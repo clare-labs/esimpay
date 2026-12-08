@@ -150,8 +150,10 @@ Click **Buy another eSIM** to return to the countries.
 1. Make sure the wallet has at least 9.19 USDC.
 2. Click **South Korea**, then the **3 GB**, 10 days plan, **Pay 9.19 USDC**, **Send 9.19 USDC**.
 3. The checkout ends on **Your payment was refunded**, with **View refund** and
-   **View original payment** links. **Recent payments** shows the 9.19 USDC sent and received.
-4. Click **Choose another plan**.
+   **View original payment** links.
+4. Reload the page. **Recent payments** lists the 9.19 USDC as **Sent** and **Received** (the list
+   does not update by itself when a refund arrives).
+5. Click **Choose another plan**.
 
 The same from the command line, paid by `USER`:
 
@@ -191,9 +193,25 @@ column. Their lines show `refund=refunded` and a `refund_tx=` hash; the short on
 `amount=5.1700000`, the other `memo="wrong"`. A line with `refund=refunding` is still on its way:
 run the command again. The order stays `pending` and expires after 15 minutes.
 
-A late payment is returned the same way. To see one, restart the backend (Ctrl+C in terminal 1)
-with `ORDER_TTL_MINUTES=1` added to the start command, create an order, wait 70 seconds, then run
-`make testnet-pay ORDER=$ORDER`. Restart without the variable afterwards.
+A late payment is returned the same way. To see one, stop the backend (Ctrl+C in terminal 1) and
+start it with orders that expire after one minute:
+
+```sh
+ORDER_TTL_MINUTES=1 FAKE_SUPPLIER_FAIL_PLANS=kr-3gb-10d USAGE_SIM_INTERVAL_SECONDS=10 make dev-backend
+```
+
+In terminal 3, create an order, pay it after it has expired, and list the unmatched payments:
+
+```sh
+ORDER=$(curl -s -X POST localhost:8080/orders -d '{"plan_id":"jp-1gb-7d"}' | jq -r .id)
+sleep 70
+make testnet-pay ORDER=$ORDER
+sleep 20
+make unmatched
+```
+
+The new line shows `refund=refunded`. Then stop the backend and start it again as in
+[step 4](#4-start-the-backend-and-the-web-app).
 
 ## D2. KYC reuse
 
@@ -259,8 +277,8 @@ sends three fields and stays at `NEEDS_INFO` with the four missing ones.
 Use the first (not the private) window.
 
 1. Make sure the wallet has at least 5.00 USDC.
-2. In the checkout click **Thailand**, then the **Pay as you go** plan (5.00 USDC deposit). If you
-   still see an eSIM result, click **Buy another eSIM** first.
+2. If the checkout still shows your last eSIM, click **Buy another eSIM**. Then click **Thailand**
+   and the **Pay as you go** plan (5.00 USDC deposit).
 3. Click **Deposit 5.00 USDC**. The wallet opens **Confirm deposit** with the price per MB, the end
    date and the contract address (yours, from step 3). Click **Deposit 5.00 USDC** there.
 4. After the confirmation screens the checkout shows **Your eSIM is active** with the QR code and a
