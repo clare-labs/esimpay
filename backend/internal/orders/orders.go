@@ -1,0 +1,258 @@
+// Package orders prices plans, stores orders in SQLite and confirms them from Stellar payments.
+package orders
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base32"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const stroopsPerCent = 100_000 // USDC has 7 decimals
+
+// Price returns the sell price in USDC stroops: wholesale plus markupPercent, rounded up to the cent.
+func Price(wholesaleCents, markupPercent int64) int64 {
+	cents := (wholesaleCents*(100+markupPercent) + 99) / 100
+	return cents * stroopsPerCent
+}
+
+// FormatAmount renders stroops as a decimal string with 7 places, e.g. "5.1800000".
+func FormatAmount(stroops int64) string {
+	return fmt.Sprintf("%d.%07d", stroops/10_000_000, stroops%10_000_000)
+}
+
+// NewMemo returns a 16-character text memo carrying 80 random bits (Stellar allows 28 bytes).
+func NewMemo() string {
+	b := make([]byte, 10)
+	rand.Read(b)
+	return strings.ToLower(base32.StdEncoding.EncodeToString(b))
+}
+
+type Order struct {
+	ID        string
+	PlanID    string
+	Amount    int64 // USDC stroops, fixed at creation
+	Memo      string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	PaidTx    string // empty until paid
+	PaidFrom  string
+}
+
+const (
+	StatusPending = "pending"
+	StatusPaid    = "paid"
+	StatusExpired = "expired"
+)
+
+func (o Order) Status(now time.Time) string {
+	switch {
+	case o.PaidTx != "":
+		return StatusPaid
+	case !now.Before(o.ExpiresAt):
+		return StatusExpired
+	}
+	return StatusPending
+}
+
+var ErrNotFound = errors.New("order not found")
+
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS orders (
+	id         TEXT PRIMARY KEY,
+	plan_id    TEXT NOT NULL,
+	amount     INTEGER NOT NULL,
+	memo       TEXT NOT NULL UNIQUE,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	paid_tx    TEXT UNIQUE,
+	paid_op    TEXT UNIQUE,
+	paid_from  TEXT
+);
+CREATE TABLE IF NOT EXISTS unmatched_payments (
+	operation_id TEXT PRIMARY KEY,
+	tx_hash      TEXT NOT NULL,
+	from_account TEXT NOT NULL,
+	asset        TEXT NOT NULL,
+	amount       TEXT NOT NULL,
+	memo         TEXT NOT NULL,
+	reason       TEXT NOT NULL,
+	seen_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cursors (
+	account TEXT PRIMARY KEY,
+	cursor  TEXT NOT NULL
+);`
+
+// Open opens or creates the database at path and its schema.
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // one writer; keeps confirmation transactions strictly serial
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create schema: %w", err)
+	}
+	return &Store{db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) Create(ctx context.Context, planID string, amount int64, ttl time.Duration, now time.Time) (Order, error) {
+	id := make([]byte, 16)
+	rand.Read(id)
+	o := Order{
+		ID:        hex.EncodeToString(id),
+		PlanID:    planID,
+		Amount:    amount,
+		Memo:      NewMemo(),
+		CreatedAt: now.Truncate(time.Second),
+		ExpiresAt: now.Add(ttl).Truncate(time.Second),
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO orders (id, plan_id, amount, memo, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		o.ID, o.PlanID, o.Amount, o.Memo, o.CreatedAt.Unix(), o.ExpiresAt.Unix())
+	return o, err
+}
+
+func (s *Store) Get(ctx context.Context, id string) (Order, error) {
+	return get(ctx, s.db, "id", id)
+}
+
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func get(ctx context.Context, q querier, column, value string) (Order, error) {
+	var o Order
+	var created, expires int64
+	var paidTx, paidFrom sql.NullString
+	err := q.QueryRowContext(ctx,
+		`SELECT id, plan_id, amount, memo, created_at, expires_at, paid_tx, paid_from FROM orders WHERE `+column+` = ?`, value).
+		Scan(&o.ID, &o.PlanID, &o.Amount, &o.Memo, &created, &expires, &paidTx, &paidFrom)
+	if errors.Is(err, sql.ErrNoRows) {
+		return o, ErrNotFound
+	}
+	o.CreatedAt, o.ExpiresAt = time.Unix(created, 0), time.Unix(expires, 0)
+	o.PaidTx, o.PaidFrom = paidTx.String, paidFrom.String
+	return o, err
+}
+
+// Cursor returns the stored Horizon paging token for account, or "" if none.
+func (s *Store) Cursor(ctx context.Context, account string) (string, error) {
+	var cursor string
+	err := s.db.QueryRowContext(ctx, `SELECT cursor FROM cursors WHERE account = ?`, account).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cursor, err
+}
+
+func (s *Store) SaveCursor(ctx context.Context, account, cursor string) error {
+	return saveCursor(ctx, s.db, account, cursor)
+}
+
+func saveCursor(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, account, cursor string) error {
+	_, err := db.ExecContext(ctx,
+		`INSERT INTO cursors (account, cursor) VALUES (?, ?) ON CONFLICT (account) DO UPDATE SET cursor = excluded.cursor`,
+		account, cursor)
+	return err
+}
+
+// Unmatched is a row of the unmatched_payments table.
+type Unmatched struct {
+	OperationID, TxHash, From, Asset, Amount, Memo, Reason string
+}
+
+func (s *Store) Unmatched(ctx context.Context) ([]Unmatched, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT operation_id, tx_hash, from_account, asset, amount, memo, reason FROM unmatched_payments ORDER BY seen_at, operation_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Unmatched
+	for rows.Next() {
+		var u Unmatched
+		if err := rows.Scan(&u.OperationID, &u.TxHash, &u.From, &u.Asset, &u.Amount, &u.Memo, &u.Reason); err != nil {
+			return nil, err
+		}
+		list = append(list, u)
+	}
+	return list, rows.Err()
+}
+
+// Apply records one payment operation seen on merchant's account and moves the cursor past
+// it, atomically. p is nil for operations that are not payments. It returns the confirmed
+// order id, or the reason the payment did not match; both are empty for skipped operations.
+// Applying the same operation twice changes nothing.
+func (s *Store) Apply(ctx context.Context, merchant string, p *Payment, cursor string) (orderID, reason string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+
+	var done int
+	if p != nil {
+		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM orders WHERE paid_op = ?`, p.OperationID).Scan(&done)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if p != nil && done == 0 {
+		var order *Order
+		if p.MemoType == "text" && p.Memo != "" {
+			o, err := get(ctx, tx, "memo", p.Memo)
+			if err == nil {
+				order = &o
+			} else if !errors.Is(err, ErrNotFound) {
+				return "", "", err
+			}
+		}
+		var used int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM orders WHERE paid_tx = ?`, p.TxHash).Scan(&used); err != nil {
+			return "", "", err
+		}
+		reason = Match(*p, merchant, order, used > 0)
+		switch reason {
+		case "":
+			orderID = order.ID
+			// The UNIQUE paid_tx and paid_op columns stop a payment from confirming twice.
+			res, err := tx.ExecContext(ctx, `UPDATE orders SET paid_tx = ?, paid_op = ?, paid_from = ? WHERE id = ? AND paid_tx IS NULL`,
+				p.TxHash, p.OperationID, p.From, order.ID)
+			if err != nil {
+				return "", "", err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return "", "", fmt.Errorf("order %s changed while confirming", order.ID)
+			}
+		case ReasonNotToMerchant:
+			reason = "" // outgoing; not ours to refund
+		default:
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO unmatched_payments (operation_id, tx_hash, from_account, asset, amount, memo, reason, seen_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				p.OperationID, p.TxHash, p.From, p.Asset(), FormatAmount(p.Amount), p.Memo, reason, time.Now().Unix()); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	if err := saveCursor(ctx, tx, merchant, cursor); err != nil {
+		return "", "", err
+	}
+	return orderID, reason, tx.Commit()
+}

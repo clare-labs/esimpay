@@ -3,32 +3,83 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
+	"github.com/stellar/go-stellar-sdk/keypair"
+
+	"github.com/clare-labs/esimpay/backend/internal/orders"
+	"github.com/clare-labs/esimpay/backend/internal/supplier"
+	"github.com/clare-labs/esimpay/backend/internal/testnet"
+	"github.com/clare-labs/esimpay/backend/internal/watcher"
 )
 
-func newHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"status":"ok"}`)
-	})
-	return mux
+func main() {
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "unmatched" {
+		err = printUnmatched()
+	} else {
+		err = run()
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
 }
 
-func main() {
+func run() error {
+	if err := testnet.LoadEnv(testnet.EnvFile); err != nil {
+		return err
+	}
+	// The parse error is dropped so that no part of the secret reaches the log.
+	secret := os.Getenv("MERCHANT_SECRET")
+	if secret == "" {
+		return errors.New("MERCHANT_SECRET is not set: run `make testnet-setup` to create backend/" + testnet.EnvFile + ", or export it")
+	}
+	merchant, err := keypair.ParseFull(secret)
+	if err != nil {
+		return errors.New("MERCHANT_SECRET is not a valid Stellar secret key")
+	}
+	markup, err := intEnv("MARKUP_PERCENT", 15)
+	if err != nil {
+		return err
+	}
+	ttl, err := intEnv("ORDER_TTL_MINUTES", 15)
+	if err != nil {
+		return err
+	}
+	if ttl == 0 {
+		return errors.New("ORDER_TTL_MINUTES must be at least 1")
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
+
+	store, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	a := &api{
+		supplier: supplier.New(),
+		store:    store,
+		markup:   markup,
+		ttl:      time.Duration(ttl) * time.Minute,
+		merchant: merchant.Address(),
+		now:      time.Now,
+	}
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           newHandler(),
+		Handler:           a.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -37,6 +88,18 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	w := &watcher.Watcher{
+		Client:   &horizonclient.Client{HorizonURL: testnet.HorizonURL, HTTP: &http.Client{Timeout: 15 * time.Second}},
+		Store:    store,
+		Merchant: merchant.Address(),
+		Poll:     5 * time.Second,
+	}
+	watched := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(watched)
+	}()
 
 	done := make(chan error, 1)
 	go func() {
@@ -47,11 +110,56 @@ func main() {
 		done <- srv.Shutdown(shutdownCtx)
 	}()
 
+	log.Printf("merchant account %s, markup %d%%, order TTL %d min", merchant.Address(), markup, ttl)
 	log.Printf("listening on %s", srv.Addr)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+		return err
 	}
 	if err := <-done; err != nil {
-		log.Fatalf("shutdown: %v", err)
+		return fmt.Errorf("shutdown: %w", err)
 	}
+	<-watched // let an in-flight confirmation commit before the store closes
+	return nil
+}
+
+func openStore() (*orders.Store, error) {
+	path := os.Getenv("DATABASE_PATH")
+	if path == "" {
+		path = filepath.Join("data", "esimpay.db") // backend/data when run from backend/
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	return orders.Open(path)
+}
+
+// printUnmatched lists payments that confirmed no order, for debugging and refunds.
+func printUnmatched() error {
+	store, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	list, err := store.Unmatched(context.Background())
+	if err != nil {
+		return err
+	}
+	for _, u := range list {
+		fmt.Printf("%s\ttx=%s\tfrom=%s\tasset=%s\tamount=%s\tmemo=%q\treason=%s\n",
+			u.OperationID, u.TxHash, u.From, u.Asset, u.Amount, u.Memo, u.Reason)
+	}
+	fmt.Fprintf(os.Stderr, "%d unmatched payments\n", len(list))
+	return nil
+}
+
+func intEnv(name string, def int64) (int64, error) {
+	s := os.Getenv(name)
+	if s == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 || n > 1_000_000 {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to 1000000, got %q", name, s)
+	}
+	return n, nil
 }
