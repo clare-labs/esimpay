@@ -2,6 +2,7 @@ package orders
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -93,12 +94,14 @@ func TestOrderLifecycle(t *testing.T) {
 		t.Errorf("Get unknown = %v", err)
 	}
 
-	// Paying A confirms A only and stores the cursor with it.
-	id, reason, err := s.Apply(ctx, merchant, usdcPayment(a, "hashA"), "100")
+	// Paying A, 1 USDC over the price, confirms A only and stores the credited amount and the cursor with it.
+	over := usdcPayment(a, "hashA")
+	over.Amount += 10_000_000
+	id, reason, err := s.Apply(ctx, merchant, over, "100")
 	if err != nil || id != a.ID || reason != "" {
 		t.Fatalf("Apply = %q, %q, %v", id, reason, err)
 	}
-	if got, _ := s.Get(ctx, a.ID); got.Status(now) != StatusPaid || got.PaidTx != "hashA" || got.PaidFrom != "GUSER" {
+	if got, _ := s.Get(ctx, a.ID); got.Status(now) != StatusPaid || got.PaidTx != "hashA" || got.PaidFrom != "GUSER" || got.Paid != a.Amount+10_000_000 {
 		t.Errorf("A after payment = %+v", got)
 	}
 	if got, _ := s.Get(ctx, b.ID); got.Status(now) != StatusPending {
@@ -148,5 +151,33 @@ func TestOrderLifecycle(t *testing.T) {
 	}
 	if got, _ := s.Get(ctx, b.ID); got.Status(now) != StatusPending {
 		t.Errorf("B changed: %+v", got)
+	}
+}
+
+func TestOpenAddsColumnsToExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The orders table as first released, with one paid order.
+	_, err = db.Exec(`CREATE TABLE orders (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, amount INTEGER NOT NULL,
+		memo TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+		paid_tx TEXT UNIQUE, paid_op TEXT UNIQUE, paid_from TEXT);
+		INSERT INTO orders VALUES ('o1', 'jp-1gb-7d', 51800000, 'memo', 0, 900, 'tx', 'op', 'GUSER')`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.Unfinished(context.Background())
+		s.Close()
+		if err != nil || len(list) != 1 || list[0].PaidTx != "tx" || list[0].State != "" {
+			t.Fatalf("Unfinished = %+v, %v", list, err)
+		}
 	}
 }
