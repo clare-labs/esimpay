@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/clare-labs/esimpay/backend/internal/auth"
+	"github.com/clare-labs/esimpay/backend/internal/kyc"
 	"github.com/clare-labs/esimpay/backend/internal/orders"
 	"github.com/clare-labs/esimpay/backend/internal/supplier"
 	"github.com/clare-labs/esimpay/backend/internal/testnet"
@@ -23,6 +25,9 @@ type api struct {
 	ttl      time.Duration
 	merchant string // public key
 	now      func() time.Time
+	auth     *auth.Server
+	kyc      *kyc.Store
+	toml     string // SEP-1 stellar.toml
 }
 
 type planJSON struct {
@@ -69,7 +74,39 @@ func (a *api) handler() http.Handler {
 	mux.HandleFunc("GET /plans", a.listPlans)
 	mux.HandleFunc("POST /orders", a.createOrder)
 	mux.HandleFunc("GET /orders/{id}", a.getOrder)
-	return mux
+
+	mux.HandleFunc("GET /.well-known/stellar.toml", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, a.toml)
+	})
+	mux.HandleFunc("GET /auth", a.auth.Challenge)
+	mux.HandleFunc("POST /auth", a.auth.Token)
+	k := &kyc.Handler{Store: a.kyc, Account: a.auth.Account, Unauthorized: auth.Unauthorized, Now: a.now}
+	mux.HandleFunc("GET /kyc/customer", k.Get)
+	mux.HandleFunc("PUT /kyc/customer", k.Put)
+	mux.HandleFunc("DELETE /kyc/customer/{account}", k.Delete)
+	return cors(mux)
+}
+
+// cors lets browser wallets on any origin call the SEP endpoints. They authenticate with a
+// bearer token, never cookies, so no credentials are allowed. Other routes are unchanged.
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p != "/auth" && p != "/.well-known/stellar.toml" && !strings.HasPrefix(p, "/kyc/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *api) listPlans(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +149,24 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, p := range plans {
 		if p.ID == req.PlanID {
-			o, err := a.store.Create(r.Context(), p.ID, orders.Price(p.WholesaleCents, a.markup), a.ttl, a.now())
+			var account string
+			if p.KYCRequired {
+				if account, err = a.auth.Account(r); err != nil {
+					auth.Unauthorized(w, err)
+					return
+				}
+				c, err := a.kyc.Get(r.Context(), account)
+				if err != nil && !errors.Is(err, kyc.ErrNotFound) {
+					internalError(w, err)
+					return
+				}
+				if c.Status() != kyc.StatusAccepted {
+					writeJSON(w, http.StatusForbidden, map[string]string{"code": "kyc_required",
+						"error": "this plan needs an accepted identity: complete SEP-12 KYC at KYC_SERVER from /.well-known/stellar.toml"})
+					return
+				}
+			}
+			o, err := a.store.Create(r.Context(), p.ID, account, orders.Price(p.WholesaleCents, a.markup), a.ttl, a.now())
 			if err != nil {
 				internalError(w, err)
 				return

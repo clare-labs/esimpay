@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/keypair"
+
+	"github.com/clare-labs/esimpay/backend/internal/auth"
+	"github.com/clare-labs/esimpay/backend/internal/kyc"
 	"github.com/clare-labs/esimpay/backend/internal/orders"
 	"github.com/clare-labs/esimpay/backend/internal/supplier"
 	"github.com/clare-labs/esimpay/backend/internal/testnet"
@@ -26,9 +30,20 @@ func newAPI(t *testing.T) (*api, *time.Time) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
+	kycStore, err := kyc.NewStore(store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	signer := keypair.MustRandom()
 	return &api{supplier: supplier.New(), store: store, markup: 15, ttl: 15 * time.Minute,
-		merchant: merchant, now: func() time.Time { return now }}, &now
+		merchant: merchant, now: clock, kyc: kycStore,
+		auth: &auth.Server{Signer: signer, Passphrase: testnet.Passphrase, HomeDomain: "localhost:8080",
+			WebAuthDomain: "localhost:8080", Issuer: "http://localhost:8080/auth", Secret: []byte("0123456789abcdef0123456789abcdef"),
+			Accounts: noAccounts{}, ChallengeTTL: auth.ChallengeTTL, Now: clock},
+		toml: stellarTOML("http://localhost:8080", signer.Address()),
+	}, &now
 }
 
 func do(t *testing.T, a *api, method, path, body string, wantStatus int, out any) {
