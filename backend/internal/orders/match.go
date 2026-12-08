@@ -39,6 +39,7 @@ const (
 	ReasonAlreadyPaid   = "order already paid"
 	ReasonShort         = "amount below order amount"
 	ReasonExpired       = "order expired before the ledger closed"
+	ReasonPayg          = "order is pay-as-you-go; its deposit goes to the balance contract"
 )
 
 // Match reports why p does not pay order, or "" if it does. order is the order whose memo
@@ -55,6 +56,8 @@ func Match(p Payment, merchant string, order *Order, hashUsed bool) string {
 		return ReasonNoMemo
 	case order == nil || order.Memo != p.Memo:
 		return ReasonUnknownMemo
+	case order.Payg != nil:
+		return ReasonPayg
 	case hashUsed:
 		return ReasonHashUsed
 	case order.PaidTx != "":

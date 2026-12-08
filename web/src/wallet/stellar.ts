@@ -1,21 +1,27 @@
 import {
+  Address,
   Asset,
   BASE_FEE,
+  Contract,
   Horizon,
   Keypair,
   Memo,
   Networks,
   NotFoundError,
+  nativeToScVal,
   Operation,
+  rpc,
   StrKey,
   TransactionBuilder,
+  xdr,
   type Transaction,
 } from '@stellar/stellar-sdk'
-import type { PaymentRequest } from '../checkout/api'
+import type { DepositRequest, PaymentRequest } from '../checkout/api'
 
 // Testnet only. Nothing in the demo wallet is configurable, so it cannot be pointed at real money.
 export const NETWORK_PASSPHRASE = Networks.TESTNET
 export const HORIZON_URL = 'https://horizon-testnet.stellar.org'
+export const RPC_URL = 'https://soroban-testnet.stellar.org'
 export const FRIENDBOT_URL = 'https://friendbot.stellar.org'
 // Circle's testnet USDC: https://developers.circle.com/stablecoins/usdc-contract-addresses
 export const USDC_ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
@@ -185,4 +191,131 @@ export async function recentActivity(address: string): Promise<Activity[]> {
     }
     return []
   })
+}
+
+const AMOUNT = /^\d+(\.\d{1,7})?$/
+
+/** "10.5" -> 105000000n stroops. */
+function stroops(amount: string) {
+  const [whole, fraction = ''] = amount.split('.')
+  return BigInt(whole) * 10_000_000n + BigInt(fraction.padEnd(7, '0'))
+}
+
+/** Checks a deposit request from the checkout before it is shown. Throws with a readable reason. */
+export function validateDeposit(req: DepositRequest, address: string) {
+  if (req.network !== 'testnet') throw new Error('This wallet only deposits on Stellar testnet.')
+  if (req.account !== address) throw new Error('The deposit is for another account than this wallet’s.')
+  if (!StrKey.isValidContract(req.contractId) || !StrKey.isValidContract(req.tokenContractId))
+    throw new Error('The balance contract address is not valid.')
+  if (!/^[0-9a-f]{64}$/.test(req.planKey)) throw new Error('The plan key is not valid.')
+  if (!AMOUNT.test(req.deposit) || stroops(req.deposit) <= 0n) throw new Error('The deposit amount is not valid.')
+  if (!AMOUNT.test(req.pricePerMb) || stroops(req.pricePerMb) <= 0n || stroops(req.pricePerMb) > stroops(req.deposit))
+    throw new Error('The price per MB is not valid.')
+  const expires = Date.parse(req.expiresAt)
+  if (!(expires > Date.now())) throw new Error('The plan’s end date is not valid.')
+}
+
+const i128 = (amount: string) => nativeToScVal(stroops(amount), { type: 'i128' })
+
+/** The arguments of open(user, plan_id, deposit, price_per_mb, expires_at) for req. */
+function openArgs(req: DepositRequest) {
+  const key = Uint8Array.from(req.planKey.match(/../g)!, (h) => parseInt(h, 16))
+  return [
+    new Address(req.account).toScVal(),
+    nativeToScVal(key, { type: 'bytes' }),
+    i128(req.deposit),
+    i128(req.pricePerMb),
+    nativeToScVal(BigInt(Math.floor(Date.parse(req.expiresAt) / 1000)), { type: 'u64' }),
+  ]
+}
+
+function sameCall(fn: xdr.InvokeContractArgs, contract: string, name: string, args: xdr.ScVal[]) {
+  return (
+    Address.fromScAddress(fn.contractAddress).toString() === contract &&
+    fn.functionName.toString() === name &&
+    fn.args.length === args.length &&
+    fn.args.every((a, i) => a.toXDR('base64') === args[i].toXDR('base64'))
+  )
+}
+
+const MAX_FEE = 10_000_000 // 1 XLM; a deposit costs a few hundredths
+
+/**
+ * Refuses a deposit transaction that does anything but what the person is shown: exactly one call
+ * of open on the balance contract with the request's values, from the request's account, whose
+ * only authorised sub-call is the USDC transfer of the deposit into the contract.
+ */
+export function checkDepositTx(tx: Transaction, req: DepositRequest) {
+  const refuse = (why: string) => new Error(`The wallet refused to sign: ${why}. Nothing was sent.`)
+  if (tx.networkPassphrase !== NETWORK_PASSPHRASE) throw refuse('the transaction is not for Stellar testnet')
+  if (tx.source !== req.account) throw refuse('the transaction is from another account')
+  if (Number(tx.fee) > MAX_FEE) throw refuse('the network fee is unexpectedly high')
+  const op = tx.operations[0]
+  if (tx.operations.length !== 1 || op.type !== 'invokeHostFunction') throw refuse('it is not a single contract call')
+  const args = openArgs(req)
+  const fn = op.func
+  if (fn.type !== 'hostFunctionTypeInvokeContract' || !sameCall(fn.invokeContract, req.contractId, 'open', args))
+    throw refuse('it is not an open of the shown plan on the shown contract')
+  const transfer = [args[0], new Address(req.contractId).toScVal(), args[2]]
+  for (const entry of op.auth ?? []) {
+    const root = entry.rootInvocation
+    if (
+      entry.credentials.type !== 'sorobanCredentialsSourceAccount' ||
+      root.function.type !== 'sorobanAuthorizedFunctionTypeContractFn' ||
+      !sameCall(root.function.contractFn, req.contractId, 'open', args) ||
+      !root.subInvocations.every(
+        (sub) =>
+          sub.function.type === 'sorobanAuthorizedFunctionTypeContractFn' &&
+          sameCall(sub.function.contractFn, req.tokenContractId, 'transfer', transfer) &&
+          sub.subInvocations.length === 0,
+      )
+    )
+      throw refuse('it authorises more than the deposit')
+  }
+}
+
+/** A deposit transaction, simulated and checked, ready to sign. */
+export interface PreparedDeposit {
+  request: DepositRequest
+  tx: Transaction
+  feeXlm: string
+}
+
+const CONTRACT_ERRORS: Record<string, string> = {
+  '1': 'This plan was already opened.',
+  '2': 'The deposit amount is not valid.',
+  '3': 'The price per MB is not valid.',
+  '4': 'The plan’s end date has passed.',
+}
+
+/** Builds open(...) with the account as source, simulates it on testnet RPC and checks the result. */
+export async function prepareDeposit(req: DepositRequest, rpcUrl = RPC_URL): Promise<PreparedDeposit> {
+  validateDeposit(req, req.account)
+  const account = await server.loadAccount(req.account)
+  const tx = new TransactionBuilder(account, { fee: FEE, networkPassphrase: NETWORK_PASSPHRASE })
+    .addOperation(new Contract(req.contractId).call('open', ...openArgs(req)))
+    .setTimeout(300)
+    .build()
+  const sim = await new rpc.Server(rpcUrl).simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(sim)) {
+    const code = /Error\(Contract, #(\d+)\)/.exec(sim.error)?.[1]
+    // #10 comes from the USDC token contract: the balance is too low.
+    if (code === '10') throw new Error('The wallet doesn’t have enough USDC for this deposit.')
+    throw new Error(CONTRACT_ERRORS[code ?? ''] ?? `Stellar testnet refused the deposit (${sim.error.split('\n')[0]}).`)
+  }
+  const prepared = rpc.assembleTransaction(tx, sim).build()
+  checkDepositTx(prepared, req)
+  return { request: req, tx: prepared, feeXlm: (Number(prepared.fee) / 1e7).toFixed(7) }
+}
+
+/** Signs and submits a prepared deposit, re-checked after signing. Resolves with the transaction hash. */
+export async function sendDeposit(prepared: PreparedDeposit, sign: Signer) {
+  const tx = await sign(prepared.tx)
+  checkDepositTx(tx, prepared.request)
+  try {
+    const result = await server.submitTransaction(tx)
+    return result.hash
+  } catch (e) {
+    throw new Error(horizonMessage(e), { cause: e })
+  }
 }

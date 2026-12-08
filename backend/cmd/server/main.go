@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/keypair"
 
 	"github.com/clare-labs/esimpay/backend/internal/auth"
+	"github.com/clare-labs/esimpay/backend/internal/balance"
 	"github.com/clare-labs/esimpay/backend/internal/fulfil"
 	"github.com/clare-labs/esimpay/backend/internal/kyc"
 	"github.com/clare-labs/esimpay/backend/internal/orders"
@@ -83,6 +85,29 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	usageEvery, err := intEnv("USAGE_SIM_INTERVAL_SECONDS", 20)
+	if err != nil {
+		return err
+	}
+	usageMB, err := intEnv("USAGE_SIM_MB", 25)
+	if err != nil {
+		return err
+	}
+	if usageEvery == 0 || usageMB == 0 {
+		return errors.New("USAGE_SIM_INTERVAL_SECONDS and USAGE_SIM_MB must be at least 1")
+	}
+	paygValidity, err := intEnv("PAYG_VALIDITY_SECONDS", 0)
+	if err != nil {
+		return err
+	}
+	rpcURL := os.Getenv("SOROBAN_RPC_URL")
+	if rpcURL == "" {
+		rpcURL = testnet.RPCURL
+	}
+	contract, paygCfg := loadPayg(rpcURL, merchant.Address())
+	if paygCfg != nil {
+		paygCfg.validity = time.Duration(paygValidity) * time.Second
+	}
 
 	store, err := openStore()
 	if err != nil {
@@ -115,6 +140,7 @@ func run() error {
 			Now:           time.Now,
 		},
 		toml: stellarTOML(publicURL.String(), signer.Address()),
+		payg: paygCfg,
 	}
 	srv := &http.Server{
 		Addr:              ":" + port,
@@ -147,6 +173,12 @@ func run() error {
 		Merchant: merchant,
 		Poll:     3 * time.Second,
 		Backoff:  time.Second,
+
+		UsageEvery: time.Duration(usageEvery) * time.Second,
+		UsageMB:    usageMB,
+	}
+	if paygCfg != nil {
+		f.Balance, f.Contract = contract, contract.Contract
 	}
 	fulfilled := make(chan struct{})
 	go func() {
@@ -179,6 +211,56 @@ func run() error {
 	<-watched // let in-flight confirmations and fulfilments commit before the store closes
 	<-fulfilled
 	return nil
+}
+
+// deploymentFile is where contracts/scripts/deploy-testnet.sh writes the balance contract, relative to backend/.
+var deploymentFile = filepath.Join("..", "contracts", "deployments", "testnet.json")
+
+// loadPayg finds the balance contract (BALANCE_CONTRACT_ID, else deploymentFile) and checks that
+// the RPC server is on testnet and reachable and that the contract's operator is the merchant
+// account. Otherwise it logs one line saying why and returns a nil *payg, which hides
+// pay-as-you-go plans; everything else works as before.
+func loadPayg(rpcURL, merchant string) (*balance.Client, *payg) {
+	contract, from := os.Getenv("BALANCE_CONTRACT_ID"), "BALANCE_CONTRACT_ID"
+	if contract == "" {
+		from = deploymentFile
+		var d struct {
+			Network    string `json:"network"`
+			ContractID string `json:"contract_id"`
+		}
+		data, err := os.ReadFile(deploymentFile)
+		if err == nil {
+			err = json.Unmarshal(data, &d)
+		}
+		if err == nil && d.Network != "testnet" {
+			err = fmt.Errorf("network is %q, not testnet", d.Network)
+		}
+		if err != nil {
+			log.Printf("pay-as-you-go plans hidden: BALANCE_CONTRACT_ID is not set and %s is unusable: %v", deploymentFile, err)
+			return nil, nil
+		}
+		contract = d.ContractID
+	}
+	c := &balance.Client{URL: rpcURL, HTTP: &http.Client{Timeout: 20 * time.Second}, Contract: contract, Source: merchant}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	passphrase, err := c.Passphrase(ctx)
+	var operator, token string
+	if err == nil && passphrase != testnet.Passphrase {
+		err = fmt.Errorf("RPC %s is not on Stellar testnet", rpcURL)
+	}
+	if err == nil {
+		operator, token, err = c.Instance(ctx)
+	}
+	if err == nil && operator != merchant {
+		err = fmt.Errorf("its operator is %s, not the merchant account %s; deploy your own with contracts/scripts/deploy-testnet.sh", operator, merchant)
+	}
+	if err != nil {
+		log.Printf("pay-as-you-go plans hidden: balance contract %q (from %s): %v", contract, from, err)
+		return nil, nil
+	}
+	log.Printf("pay-as-you-go plans on balance contract %s (from %s), token %s, RPC %s", contract, from, token, rpcURL)
+	return c, &payg{contract: contract, token: token}
 }
 
 // parsePublicURL reads PUBLIC_URL, the base URL wallets reach this server at. Its host is the

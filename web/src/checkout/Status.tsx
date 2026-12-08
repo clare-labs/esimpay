@@ -4,6 +4,7 @@ import { Flag } from './Flag'
 import { formatAmount, formatData, formatDays, parseLpa } from './format'
 import { AlertIcon, CheckIcon } from './icons'
 import { CopyField, TxLink } from './parts'
+import { PaygStatus } from './Payg'
 import { Qr } from './Qr'
 
 export function Status({ headingRef, ...props }: {
@@ -12,12 +13,16 @@ export function Status({ headingRef, ...props }: {
   plan: Plan | undefined
   txHash: string | null
   pollError: boolean
+  ending: boolean
+  endError: string | null
+  onEndPlan: () => void
   onStartOver: () => void
   headingRef: Ref<HTMLHeadingElement>
 }) {
   const { order, status, plan } = props
   const ids = useId()
   const amount = `${formatAmount(order.amount_usdc)} USDC`
+  const what = order.payg ? 'deposit' : 'payment'
   const paymentTx = order.payment_tx_hash ?? props.txHash
   const heading = (text: string) => (
     <h2 id={`${ids}-h`} ref={headingRef} tabIndex={-1}>
@@ -35,11 +40,15 @@ export function Status({ headingRef, ...props }: {
     </p>
   )
 
+  if (order.payg && (status === 'active' || status === 'closing' || status === 'closed' || status === 'refunded')) {
+    return <PaygStatus {...props} order={{ ...order, payg: order.payg }} headingRef={headingRef} />
+  }
+
   if (status === 'pending' || status === 'paid') {
     const paid = status === 'paid'
     return (
       <section aria-labelledby={`${ids}-h`} aria-busy="true">
-        {heading(paid ? 'Payment confirmed' : 'Confirming your payment')}
+        {heading(paid ? `${order.payg ? 'Deposit' : 'Payment'} confirmed` : `Confirming your ${what}`)}
         <p className="lede">
           {paid
             ? 'Your eSIM is being issued. This page updates on its own.'
@@ -49,11 +58,11 @@ export function Status({ headingRef, ...props }: {
           <li className="done">
             <CheckIcon />
             <span>
-              Payment of {amount} sent
+              {order.payg ? 'Deposit' : 'Payment'} of {amount} sent
               {paymentTx && (
                 <>
                   <br />
-                  <TxLink hash={paymentTx}>View payment</TxLink>
+                  <TxLink hash={paymentTx}>View {what}</TxLink>
                 </>
               )}
             </span>
@@ -73,65 +82,12 @@ export function Status({ headingRef, ...props }: {
   }
 
   if (status === 'fulfilled' && order.esim) {
-    const { address, code } = parseLpa(order.esim.lpa)
     return (
       <section aria-labelledby={`${ids}-h`} className="result">
         {heading('Your eSIM is ready')}
-        <article className="ticket pass" aria-label="eSIM">
-          <div className="ticket-main">
-            <div className="ticket-route">
-              {plan && <Flag country={plan.country} size="lg" />}
-              <div>
-                <p className="ticket-country">{plan?.country_name ?? 'eSIM'}</p>
-                {plan && (
-                  <p className="ticket-sub">
-                    {formatData(plan.data_mb)} for {formatDays(plan.validity_days)}
-                  </p>
-                )}
-              </div>
-              <span className="stamp" aria-hidden="true">
-                <CheckIcon />
-              </span>
-            </div>
-            <div className="qr-frame">
-              <Qr value={order.esim.lpa} label={`QR code of the eSIM activation string ${order.esim.lpa}`} />
-            </div>
-            <p className="footnote center">Scan from the phone that will use the eSIM, or enter the details below.</p>
-          </div>
-          <div className="ticket-stub">
-            <dl className="details">
-              <CopyField label="SM-DP+ address" value={address} />
-              <CopyField label="Activation code" value={code} />
-              <CopyField label="Activation string" value={order.esim.lpa} />
-              <div className="copy-field">
-                <dt>ICCID</dt>
-                <dd>
-                  <span className="copy-value">{order.esim.iccid}</span>
-                </dd>
-              </div>
-            </dl>
-          </div>
-        </article>
+        <EsimPass esim={order.esim} plan={plan} />
 
-        <h3>Install it</h3>
-        <div className="install">
-          <section aria-label="iPhone">
-            <h4>iPhone</h4>
-            <ol>
-              <li>Open Settings, then Cellular (or Mobile Data), then Add eSIM.</li>
-              <li>Choose Use QR Code and scan, or Enter Details Manually and paste the SM-DP+ address and activation code.</li>
-              <li>When you arrive, turn on the new line for data and allow data roaming on it.</li>
-            </ol>
-          </section>
-          <section aria-label="Android">
-            <h4>Android</h4>
-            <ol>
-              <li>Open Settings, then Network &amp; internet, then SIMs, and tap Add eSIM or Download a SIM.</li>
-              <li>Scan the QR code, or choose to enter a code and paste the activation string.</li>
-              <li>When you arrive, pick the eSIM for mobile data and turn on roaming for it.</li>
-            </ol>
-          </section>
-        </div>
+        <InstallSteps />
         <p className="footnote">
           Paid {amount}
           {paymentTx && (
@@ -219,5 +175,73 @@ export function Status({ headingRef, ...props }: {
       )}
       {startOver('Start again')}
     </section>
+  )
+}
+
+/** The eSIM as a boarding-pass ticket: QR code and the details to enter by hand. */
+export function EsimPass({ esim, plan, payg }: { esim: NonNullable<Order['esim']>; plan: Plan | undefined; payg?: boolean }) {
+  const { address, code } = parseLpa(esim.lpa)
+  return (
+    <article className="ticket pass" aria-label="eSIM">
+      <div className="ticket-main">
+        <div className="ticket-route">
+          {plan && <Flag country={plan.country} size="lg" />}
+          <div>
+            <p className="ticket-country">{plan?.country_name ?? 'eSIM'}</p>
+            {plan && (
+              <p className="ticket-sub">
+                {payg ? `Pay as you go, up to ${formatDays(plan.validity_days)}` : `${formatData(plan.data_mb)} for ${formatDays(plan.validity_days)}`}
+              </p>
+            )}
+          </div>
+          <span className="stamp" aria-hidden="true">
+            <CheckIcon />
+          </span>
+        </div>
+        <div className="qr-frame">
+          <Qr value={esim.lpa} label={`QR code of the eSIM activation string ${esim.lpa}`} />
+        </div>
+        <p className="footnote center">Scan from the phone that will use the eSIM, or enter the details below.</p>
+      </div>
+      <div className="ticket-stub">
+        <dl className="details">
+          <CopyField label="SM-DP+ address" value={address} />
+          <CopyField label="Activation code" value={code} />
+          <CopyField label="Activation string" value={esim.lpa} />
+          <div className="copy-field">
+            <dt>ICCID</dt>
+            <dd>
+              <span className="copy-value">{esim.iccid}</span>
+            </dd>
+          </div>
+        </dl>
+      </div>
+    </article>
+  )
+}
+
+export function InstallSteps() {
+  return (
+    <>
+      <h3>Install it</h3>
+      <div className="install">
+        <section aria-label="iPhone">
+          <h4>iPhone</h4>
+          <ol>
+            <li>Open Settings, then Cellular (or Mobile Data), then Add eSIM.</li>
+            <li>Choose Use QR Code and scan, or Enter Details Manually and paste the SM-DP+ address and activation code.</li>
+            <li>When you arrive, turn on the new line for data and allow data roaming on it.</li>
+          </ol>
+        </section>
+        <section aria-label="Android">
+          <h4>Android</h4>
+          <ol>
+            <li>Open Settings, then Network &amp; internet, then SIMs, and tap Add eSIM or Download a SIM.</li>
+            <li>Scan the QR code, or choose to enter a code and paste the activation string.</li>
+            <li>When you arrive, pick the eSIM for mobile data and turn on roaming for it.</li>
+          </ol>
+        </section>
+      </div>
+    </>
   )
 }

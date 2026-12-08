@@ -14,12 +14,13 @@ interface Country {
 
 function countries(plans: Plan[]): Country[] {
   const byCode = new Map<string, Country>()
-  for (const p of plans) {
+  // A pay-as-you-go plan's price is its deposit, not a price "from".
+  for (const p of [...plans].sort((a, b) => Number(!!a.payg) - Number(!!b.payg))) {
     const c = byCode.get(p.country)
     if (!c) byCode.set(p.country, { code: p.country, name: p.country_name, plans: 1, from: p.price_usdc })
     else {
       c.plans++
-      if (Number(p.price_usdc) < Number(c.from)) c.from = p.price_usdc
+      if (!p.payg && Number(p.price_usdc) < Number(c.from)) c.from = p.price_usdc
     }
   }
   return [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name))

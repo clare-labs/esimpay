@@ -62,6 +62,7 @@ type fakeHorizon struct {
 	drop            bool // submissions time out without reaching the ledger
 	noTrust         bool // the payer has no USDC trustline
 	crashAfterApply bool
+	onApply         func(tx *txnbuild.Transaction, hash string) // the balance contract's side of a transaction
 }
 
 func newHorizon() *fakeHorizon {
@@ -108,6 +109,9 @@ func (h *fakeHorizon) SubmitTransactionXDR(envelope string) (horizon.Transaction
 	h.seq++
 	h.applied[hash] = !h.noTrust
 	h.txs = append(h.txs, tx)
+	if h.onApply != nil {
+		h.onApply(tx, hash)
+	}
 	if h.crashAfterApply {
 		h.crashAfterApply = false
 		panic("crash after refund submit")

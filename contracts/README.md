@@ -23,7 +23,7 @@ selects (it is fetched if needed).
   `--user-close` run, and needs 5 USDC to open a plan.
 - The demo checks balances exactly, so do not run two at once with the same accounts.
 - `USDC_ISSUER` overrides the issuer, which is otherwise read from
-  `backend/cmd/testnet-setup/main.go`.
+  `backend/internal/testnet/testnet.go`.
 - Secrets are read from `backend/.env.testnet` and passed to the CLI through the environment. The
   CLI gets a temporary config directory, so your identities are neither used nor changed.
 

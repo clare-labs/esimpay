@@ -849,6 +849,156 @@ h4 {
   font-weight: 650;
 }
 
+/* Pay as you go */
+
+.plan-payg {
+  grid-template-columns: 1fr auto auto;
+}
+.payg-tag {
+  justify-self: start;
+  margin-block-end: var(--s-1);
+  padding: 3px var(--s-2);
+  border-radius: var(--r-sm);
+  background: color-mix(in oklab, var(--c-accent) 12%, var(--c-surface));
+  color: var(--c-accent);
+  font-size: var(--t-xs);
+  font-stretch: 100%;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: 0;
+}
+.plan-payg .row-title {
+  font-variant-numeric: tabular-nums;
+}
+.plan-payg:disabled .payg-tag {
+  background: var(--c-surface);
+  color: var(--c-ink-2);
+}
+.payg-note {
+  font-size: var(--t-sm);
+  color: var(--c-ink-2);
+  text-wrap: pretty;
+}
+.ticket-facts .payg-price {
+  font-size: var(--t-md);
+  font-weight: 560;
+}
+.ticket-facts .payg-price .figure {
+  display: block;
+  font-size: var(--t-2xl);
+}
+
+.usage {
+  display: grid;
+  gap: var(--s-3);
+  padding: var(--s-5);
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+}
+.usage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+}
+.usage-head h3 {
+  margin: 0;
+}
+.sim-tag {
+  padding: 2px var(--s-2);
+  border: 1px dashed var(--c-line-strong);
+  border-radius: var(--r-pill);
+  color: var(--c-ink-2);
+  font-size: var(--t-xs);
+  font-weight: 620;
+}
+.usage-mb {
+  color: var(--c-ink-2);
+}
+.usage-mb .figure {
+  font-size: var(--t-3xl);
+  line-height: 1;
+  color: var(--c-ink);
+}
+.usage-bar {
+  height: 10px;
+  border-radius: var(--r-pill);
+  background: var(--c-surface-2);
+  outline: 1px solid var(--c-line);
+  outline-offset: -1px;
+  overflow: hidden;
+}
+.usage-bar span {
+  display: block;
+  height: 100%;
+  min-inline-size: 4px;
+  border-radius: inherit;
+  background: var(--c-accent);
+  transition: inline-size var(--d-slow) var(--ease);
+}
+.usage-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s-3) var(--s-4);
+}
+.usage-facts dt {
+  font-size: var(--t-xs);
+  color: var(--c-ink-2);
+}
+.usage-facts dd {
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+}
+.charges-title {
+  margin: var(--s-2) 0 0;
+  font-size: var(--t-sm);
+}
+.charges {
+  display: grid;
+  font-size: var(--t-sm);
+}
+.charges li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: var(--s-3);
+  min-height: 44px;
+  border-top: 1px solid var(--c-line);
+}
+.charge-what {
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+}
+.charges time {
+  color: var(--c-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.confirm {
+  display: grid;
+  gap: var(--s-3);
+  padding: var(--s-5);
+  border: 1px solid color-mix(in oklab, var(--c-warn) 45%, var(--c-surface));
+  border-radius: var(--r-lg);
+  background: color-mix(in oklab, var(--c-warn) 8%, var(--c-surface));
+}
+.confirm h3 {
+  margin: 0;
+}
+.confirm-actions {
+  display: grid;
+  gap: var(--s-3);
+}
+.confirm-actions .secondary {
+  justify-self: stretch;
+}
+@container (min-width: 520px) {
+  .confirm-actions {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
 /* Identity check */
 
 .notice-warn {

@@ -204,3 +204,156 @@ it('forgets a stored order the API no longer knows', async () => {
   expect(await screen.findByRole('heading', { name: 'Where are you travelling?' })).toBeTruthy()
   await waitFor(() => expect(localStorage.getItem(STORE)).toBeNull())
 })
+
+// Pay as you go
+
+const ACCOUNT = 'GCLMTWENJX7L66TQB2652AQLBDCTGV3NHH67OX4A5NHJUSX7VUUWS7YH'
+const CONTRACT = 'CBEZ65MNDA5MRDFLCWOXW2FCC57UUJRDKX67CKSPIMGKAPTFCEL3KL2B'
+const TOKEN = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
+const paygPlan: Plan = {
+  id: 'jp-payg-30d',
+  country: 'JP',
+  country_name: 'Japan',
+  data_mb: 0,
+  validity_days: 30,
+  price_usdc: '10.0000000',
+  kyc_required: false,
+  payg: true,
+  price_per_mb_usdc: '0.0040250',
+  deposit_usdc: '10.0000000',
+}
+const withPayg = [...plans, paygPlan]
+const charge = (n: number) => ({ report_id: n, mb: 25, amount: '0.1006250', tx_hash: `${n}`.repeat(64), at: new Date().toISOString() })
+
+function paygOrder(status: Order['status'], payg: Partial<NonNullable<Order['payg']>> = {}, extra: Partial<Order> = {}): Order {
+  return order({
+    plan_id: 'jp-payg-30d',
+    amount_usdc: '10.0000000',
+    status,
+    ...extra,
+    payg: {
+      contract_id: CONTRACT,
+      plan_key: 'ab'.repeat(32),
+      account: ACCOUNT,
+      deposit: '10.0000000',
+      price_per_mb: '0.0040250',
+      expires_at: '2027-01-07T10:00:00Z',
+      token_contract_id: TOKEN,
+      network_passphrase: 'Test SDF Network ; September 2015',
+      usage_simulated: true,
+      mb_used: 0,
+      charged: '0.0000000',
+      remaining: '10.0000000',
+      charges: [],
+      ...payg,
+    },
+  })
+}
+
+async function openJapan(props: Partial<Parameters<typeof Checkout>[0]> = {}) {
+  render(<Checkout apiBase={API} pay={vi.fn()} {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Japan/ }))
+}
+
+it('lists pay as you go apart, and blocks it when the host cannot deposit', async () => {
+  api({ 'GET /plans': () => json(withPayg) })
+  await openJapan()
+  const row = screen.getByRole('button', { name: /Pay as you go.*0.004025 USDC per MB.*Unused balance returns.*10.00 USDC deposit/ }) as HTMLButtonElement
+  expect(row.disabled).toBe(true)
+  expect(screen.getByText(/need a wallet that can make contract deposits/)).toBeTruthy()
+  // The deposit is not a price "from" on the destination list either.
+  cleanup()
+  api({ 'GET /plans': () => json(withPayg) })
+  render(<Checkout apiBase={API} pay={vi.fn()} />)
+  expect((await screen.findByRole('button', { name: /^Japan/ })).textContent).toContain('5.18')
+})
+
+it('deposits through the host and waits for the contract to confirm it', async () => {
+  const create = vi.fn(() => json(paygOrder('pending'), 201))
+  const fetchMock = api({ 'GET /plans': () => json(withPayg), 'POST /orders': create })
+  const deposit = vi.fn().mockResolvedValue(TX)
+  const pay = vi.fn()
+  await openJapan({ deposit, pay, account: ACCOUNT })
+  expect(screen.getByText(/Pay as you go holds a deposit in a Stellar contract/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /^Pay as you go/ }))
+  expect(screen.getByText(/at most the deposit/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Deposit 10.00 USDC' }))
+
+  expect(await screen.findByRole('heading', { name: 'Confirming your deposit' })).toBeTruthy()
+  const body = JSON.parse(String(fetchMock.mock.calls.find((c) => c[1]?.method === 'POST')![1]!.body))
+  expect(body).toEqual({ plan_id: 'jp-payg-30d', account: ACCOUNT })
+  expect(pay).not.toHaveBeenCalled()
+  expect(deposit).toHaveBeenCalledWith({
+    contractId: CONTRACT,
+    planKey: 'ab'.repeat(32),
+    deposit: '10.0000000',
+    pricePerMb: '0.0040250',
+    expiresAt: '2027-01-07T10:00:00Z',
+    tokenContractId: TOKEN,
+    account: ACCOUNT,
+    network: 'testnet',
+  })
+  expect(JSON.parse(localStorage.getItem(STORE)!)).toEqual({ id: 'ord-1', txHash: TX })
+})
+
+it('active: shows the eSIM, simulated usage with charge links, and ends the plan after confirmation', async () => {
+  const active = paygOrder(
+    'active',
+    { mb_used: 50, charged: '0.2012500', remaining: '9.7987500', open_tx_hash: TX, charges: [charge(1), charge(2)] },
+    { payment_tx_hash: TX, esim: { supplier_order_id: 'sup-1', iccid: '8981100022233344455', lpa: LPA } },
+  )
+  localStorage.setItem(STORE, JSON.stringify({ id: 'ord-1', txHash: TX }))
+  const close = vi.fn(() => json({ ...active, status: 'closing', payg: { ...active.payg, close_reason: 'ended by user' } }, 202))
+  api({ 'GET /plans': () => json(withPayg), 'GET /orders/ord-1': () => json(active), 'POST /orders/ord-1/close': close })
+  render(<Checkout apiBase={API} pay={vi.fn()} />)
+
+  expect(await screen.findByRole('heading', { name: 'Your eSIM is active' })).toBeTruthy()
+  expect(decodeQr(screen.getByRole('img', { name: /QR code/ }))).toBe(LPA)
+  const usage = screen.getByRole('article', { name: 'Usage' })
+  expect(within(usage).getByText('Simulated usage')).toBeTruthy()
+  expect(within(usage).getByText('50 MB')).toBeTruthy()
+  expect(within(usage).getByText('0.20125 USDC')).toBeTruthy()
+  expect(within(usage).getByText('9.79875 USDC')).toBeTruthy()
+  expect(within(usage).getByRole('link', { name: /^View ?charge 2/ }).getAttribute('href')).toBe(
+    `https://stellar.expert/explorer/testnet/tx/${'2'.repeat(64)}`,
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: 'End plan and get the rest back' }))
+  expect(screen.getByRole('heading', { name: 'End this plan now?' })).toBe(document.activeElement)
+  expect(screen.getByText(/9.79875 USDC goes back to your wallet/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Keep the plan' }))
+  expect(close).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'End plan and get the rest back' })).toBe(document.activeElement)
+
+  fireEvent.click(screen.getByRole('button', { name: 'End plan and get the rest back' }))
+  fireEvent.click(screen.getByRole('button', { name: 'End plan' }))
+  expect(await screen.findByRole('heading', { name: 'Ending your plan' })).toBeTruthy()
+  expect(close).toHaveBeenCalledTimes(1)
+})
+
+it('closed: says what was charged and returned, with the close transaction', async () => {
+  const closeTx = 'c'.repeat(64)
+  await resume(
+    paygOrder(
+      'closed',
+      { mb_used: 50, charged: '0.2012500', remaining: '0.0000000', refunded: '9.7987500', open_tx_hash: TX, charges: [charge(1), charge(2)], close_tx_hash: closeTx, close_reason: 'expired' },
+      { payment_tx_hash: TX },
+    ),
+    TX,
+  )
+  expect(await screen.findByRole('heading', { name: 'Your plan ended' })).toBeTruthy()
+  expect(screen.getByText(/The plan reached its end date. You paid 0.20125 USDC for the data you used and 9.79875 USDC went back/)).toBeTruthy()
+  expect(screen.getByRole('link', { name: /View the return of the rest/ }).getAttribute('href')).toContain(closeTx)
+  expect(screen.getByRole('link', { name: /View deposit/ }).getAttribute('href')).toContain(TX)
+  expect(screen.queryByRole('button', { name: /End plan/ })).toBeNull()
+})
+
+it('refunded: a deposit the supplier could not serve goes back in full', async () => {
+  await resume(
+    paygOrder('refunded', { refunded: '10.0000000', open_tx_hash: TX, close_tx_hash: 'd'.repeat(64), close_reason: 'supplier failed' }, { payment_tx_hash: TX }),
+    TX,
+  )
+  expect(await screen.findByRole('heading', { name: 'Your deposit was returned' })).toBeTruthy()
+  expect(screen.getByText(/the full 10.00 USDC deposit went back to your wallet/)).toBeTruthy()
+  expect(screen.getByRole('link', { name: /View refund/ }).getAttribute('href')).toContain('d'.repeat(64))
+})
