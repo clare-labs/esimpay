@@ -8,6 +8,8 @@ import (
 
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/protocols/horizon"
+
+	"github.com/clare-labs/esimpay/backend/internal/testnet"
 )
 
 func read(t *testing.T, path string) string {
@@ -42,6 +44,13 @@ func TestLoadKeysCreatesThenReuses(t *testing.T) {
 	if first[0].Seed() == first[1].Seed() {
 		t.Error("MERCHANT and USER share a key")
 	}
+	values := testnet.ParseEnv([]byte(written))
+	if _, err := keypair.ParseFull(values["SIGNING_SECRET"]); err != nil {
+		t.Error("no valid SIGNING_SECRET")
+	}
+	if len(values["JWT_SECRET"]) != 64 || values["JWT_SECRET"] == values["SIGNING_SECRET"] {
+		t.Error("no 32-byte hex JWT_SECRET")
+	}
 	if read(t, path) != written {
 		t.Error("file rewritten on second load")
 	}
@@ -66,7 +75,7 @@ func TestLoadKeysKeepsExistingLines(t *testing.T) {
 	if keys[0].Seed() != merchant.Seed() {
 		t.Error("existing MERCHANT key not reused")
 	}
-	if got, want := read(t, path), before+"\nUSER_SECRET="+keys[1].Seed()+"\n"; got != want {
+	if got, want := read(t, path), before+"\nUSER_SECRET="+keys[1].Seed()+"\n"; !strings.HasPrefix(got, want) {
 		t.Error("existing content was not preserved")
 	}
 	if load(t, path)[1].Seed() != keys[1].Seed() {

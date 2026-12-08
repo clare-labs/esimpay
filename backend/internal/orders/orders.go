@@ -45,6 +45,8 @@ type Order struct {
 	PaidTx    string // empty until paid
 	PaidFrom  string
 	Paid      int64 // USDC stroops credited by the payment; can exceed Amount
+	// KYCAccount is the SEP-10 account whose accepted KYC allowed the order, for plans that need it.
+	KYCAccount string
 
 	// Set by fulfilment once paid.
 	State           string // "", StateRefunding, StatusFulfilled, StatusRefunded or StatusRefundFailed
@@ -125,10 +127,11 @@ var addedColumns = []string{
 	"refund_expires INTEGER NOT NULL DEFAULT 0",
 	"refund_attempts INTEGER NOT NULL DEFAULT 0",
 	"fail_reason TEXT NOT NULL DEFAULT ''",
+	"kyc_account TEXT NOT NULL DEFAULT ''",
 }
 
 const columns = `id, plan_id, amount, memo, created_at, expires_at, paid_tx, paid_from, paid_amount, state,
-	supplier_order_id, iccid, lpa, refund_tx, refund_envelope, refund_expires, refund_attempts, fail_reason`
+	supplier_order_id, iccid, lpa, refund_tx, refund_envelope, refund_expires, refund_attempts, fail_reason, kyc_account`
 
 // Open opens or creates the database at path and its schema.
 func Open(path string) (*Store, error) {
@@ -152,20 +155,25 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Create(ctx context.Context, planID string, amount int64, ttl time.Duration, now time.Time) (Order, error) {
+// DB is the underlying database, for packages that keep their own tables in it.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// Create stores a new pending order. kycAccount is empty for plans that need no KYC.
+func (s *Store) Create(ctx context.Context, planID, kycAccount string, amount int64, ttl time.Duration, now time.Time) (Order, error) {
 	id := make([]byte, 16)
 	rand.Read(id)
 	o := Order{
-		ID:        hex.EncodeToString(id),
-		PlanID:    planID,
-		Amount:    amount,
-		Memo:      NewMemo(),
-		CreatedAt: now.Truncate(time.Second),
-		ExpiresAt: now.Add(ttl).Truncate(time.Second),
+		ID:         hex.EncodeToString(id),
+		PlanID:     planID,
+		KYCAccount: kycAccount,
+		Amount:     amount,
+		Memo:       NewMemo(),
+		CreatedAt:  now.Truncate(time.Second),
+		ExpiresAt:  now.Add(ttl).Truncate(time.Second),
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO orders (id, plan_id, amount, memo, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		o.ID, o.PlanID, o.Amount, o.Memo, o.CreatedAt.Unix(), o.ExpiresAt.Unix())
+		`INSERT INTO orders (id, plan_id, amount, memo, created_at, expires_at, kyc_account) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		o.ID, o.PlanID, o.Amount, o.Memo, o.CreatedAt.Unix(), o.ExpiresAt.Unix(), o.KYCAccount)
 	return o, err
 }
 
@@ -190,7 +198,7 @@ func scan(row interface{ Scan(...any) error }) (Order, error) {
 	var created, expires int64
 	var paidTx, paidFrom sql.NullString
 	err := row.Scan(&o.ID, &o.PlanID, &o.Amount, &o.Memo, &created, &expires, &paidTx, &paidFrom, &o.Paid, &o.State,
-		&o.SupplierOrderID, &o.ICCID, &o.LPA, &o.RefundTx, &o.RefundEnvelope, &o.RefundExpires, &o.RefundAttempts, &o.Reason)
+		&o.SupplierOrderID, &o.ICCID, &o.LPA, &o.RefundTx, &o.RefundEnvelope, &o.RefundExpires, &o.RefundAttempts, &o.Reason, &o.KYCAccount)
 	o.CreatedAt, o.ExpiresAt = time.Unix(created, 0), time.Unix(expires, 0)
 	o.PaidTx, o.PaidFrom = paidTx.String, paidFrom.String
 	return o, err

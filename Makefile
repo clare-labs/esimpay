@@ -1,4 +1,4 @@
-.PHONY: check check-backend check-web check-contracts dev-backend dev-web testnet-setup testnet-pay unmatched
+.PHONY: check check-backend check-web check-contracts dev-backend dev-web testnet-setup testnet-pay testnet-kyc unmatched
 
 # soroban-sdk 30 only builds with stellar-cli 30+. An older or missing system CLI is left
 # alone and a pinned copy is fetched under contracts/target/ instead.
@@ -45,6 +45,10 @@ testnet-setup:
 # make testnet-pay ORDER=<id> [ARGS="-asset XLM | -amount 5.17 | -memo wrong"]
 testnet-pay:
 	cd backend && go run ./cmd/testnet-pay -order "$(ORDER)" $(ARGS)
+
+# make testnet-kyc [ARGS="-partial | -delete | -print-token"]
+testnet-kyc:
+	cd backend && go run ./cmd/testnet-kyc $(ARGS)
 
 unmatched:
 	cd backend && go run ./cmd/server unmatched

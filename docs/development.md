@@ -24,6 +24,7 @@ Linux builds of the Stellar CLI also need the `libdbus-1` and `libudev` runtime 
 | `make dev-web` | Installs web dependencies and runs the Vite dev server. It proxies `/api/*` to `http://localhost:8080/*`. |
 | `make testnet-setup` | Prepares the Stellar testnet accounts below. Needs network access. |
 | `make testnet-pay ORDER=<id>` | Pays an order of the running API from `USER` and prints the transaction hash. `ARGS="-asset XLM"`, `ARGS="-amount 5.17"` or `ARGS="-memo wrong"` send a wrong payment instead. |
+| `make testnet-kyc` | Plays a wallet against the running API: SEP-10 sign-in as `USER`, then SEP-12 KYC with a fixed test identity. See [Identity (KYC)](#identity-kyc). |
 | `make unmatched` | Lists incoming payments that confirmed no order, with the reason. |
 
 `check-backend`, `check-web` and `check-contracts` run one part of `check`.
@@ -45,14 +46,17 @@ The USDC is Circle's testnet asset, issuer
 `USER` from [Circle's faucet](https://faucet.circle.com) and run the target again.
 
 The secret keys are in `backend/.env.testnet` as `MERCHANT_SECRET` and `USER_SECRET` (variable
-names in `backend/.env.example`). Git ignores the file; never commit it. Running the target again
+names in `backend/.env.example`). The same file gets the server's `SIGNING_SECRET` (the SEP-10
+signing key; its account is never created on the network) and `JWT_SECRET` (32 random bytes, hex,
+that sign session tokens). Git ignores the file; never commit it. Running the target again
 reuses the keys and only does what is missing, so it also restores the accounts after a testnet
 reset. Delete the file to start with new accounts.
 
 ## Backend API
 
 JSON over HTTP. Errors are `{"error": "..."}` with status 400 (bad JSON or no `plan_id`), 404
-(unknown order), 413 (body over 4 KiB) or 422 (unknown `plan_id`).
+(unknown order), 413 (body over 4 KiB) or 422 (unknown `plan_id`). Plans with
+`"kyc_required": true` also answer 401 or 403, see [Identity (KYC)](#identity-kyc).
 
 `GET /plans` lists all plans; `?country=JP` keeps one country. Prices are USDC with 7 decimals:
 the supplier's wholesale USD price plus `MARKUP_PERCENT`, rounded up to the cent (1 USD = 1 USDC).
@@ -95,6 +99,9 @@ $ curl -s localhost:8080/orders/4ba148b5...
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | `8080` | |
+| `PUBLIC_URL` | `http://localhost:8080` | Base URL wallets reach the API at. `stellar.toml` points at `<PUBLIC_URL>/auth` and `<PUBLIC_URL>/kyc`; its host (with port) is the SEP-10 home domain and web auth domain. SEP-1 wants `https://` outside local development. Set it when `PORT` changes. |
+| `SIGNING_SECRET` | from `backend/.env.testnet` | SEP-10 server signing key. Required. |
+| `JWT_SECRET` | from `backend/.env.testnet` | HS256 key for session tokens, at least 32 characters. Required. Changing it signs everybody out. |
 | `MERCHANT_SECRET` | from `backend/.env.testnet` | Receives the payments. The server will not start without it. A variable already set in the environment wins over the file, so `MERCHANT_SECRET= make dev-backend` shows the error. |
 | `DATABASE_PATH` | `data/esimpay.db` | Relative to `backend/`. SQLite through `modernc.org/sqlite` (pure Go, no C compiler). Git ignores `backend/data/`. Delete the file to start over. |
 | `MARKUP_PERCENT` | `15` | Whole percent. |
@@ -148,11 +155,77 @@ make testnet-pay ORDER=<id>        # or ARGS="-amount 10.19" to overpay; all of 
 curl -s localhost:8080/orders/<id> # "refunded" with refund_tx_hash within about 20 seconds
 ```
 
+### Identity (KYC)
+
+Some plans (`"kyc_required": true` in `GET /plans`) need an identity check before they can be
+ordered. A wallet does it with the Stellar standards, so any SEP-10/SEP-12 client works:
+
+| Endpoint | Standard | |
+| --- | --- | --- |
+| `GET /.well-known/stellar.toml` | [SEP-1](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md) | `NETWORK_PASSPHRASE` (testnet), `SIGNING_KEY`, `WEB_AUTH_ENDPOINT`, `KYC_SERVER`. `text/plain`. |
+| `GET /auth?account=G...` | [SEP-10](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0010.md) | Challenge transaction signed by `SIGNING_KEY`, valid 15 minutes. Classic `G...` accounts only: muxed (`M...`) and contract (`C...`) accounts and `memo` get 400. |
+| `POST /auth` | SEP-10 | Signed challenge as JSON `{"transaction": "..."}` or form `transaction=...`; returns `{"token": "<JWT>"}`. |
+| `GET /kyc/customer` | [SEP-12](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0012.md) | `status` and the `fields` still needed (`NEEDS_INFO`) or `provided_fields` (`ACCEPTED`). |
+| `PUT /kyc/customer` | SEP-12 | SEP-9 fields as JSON, `application/x-www-form-urlencoded` or `multipart/form-data`; returns `{"id": "..."}` with 202. |
+| `DELETE /kyc/customer/{account}` | SEP-12 | Deletes all stored identity data of the caller; `{account}` must be the token's account. |
+
+SEP-10 verification uses the Go SDK's `txnbuild.ReadChallengeTx` and
+`VerifyChallengeTxThreshold`/`VerifyChallengeTxSigners`: the server signature, time bounds,
+home domain and web auth domain are checked; an account on the network must sign with signers
+meeting its medium threshold, one that does not exist with its master key only. Each challenge
+gets one token. The token is an HS256 JWT with `iss` `<PUBLIC_URL>/auth`, `sub` the `G...`
+account, `iat` and `exp` one hour later. Signers come from Horizon testnet.
+
+The KYC endpoints need `Authorization: Bearer <token>` (401 without a valid one). The customer is
+always the token's account: an `account` parameter that differs gets 403, an `id` of somebody
+else 404. Required SEP-9 fields:
+
+| Field | Rule |
+| --- | --- |
+| `first_name`, `last_name` | 1 to 100 characters |
+| `birth_date` | `YYYY-MM-DD`, not in the future, at least 18 years ago |
+| `email_address` | a plain address like `name@example.com`, at most 254 characters |
+| `address_country_code` | ISO 3166-1 alpha-3 in capitals, like `VNM` (format only, not checked against the code list) |
+| `id_type` | `passport`, `drivers_license` or `id_card` |
+| `id_number` | 1 to 64 letters, digits, spaces or hyphens |
+
+A bad value, a field not in this list, a document field such as `photo_id_front` or any file
+upload gets 400 `{"error": "..."}` and nothing of that request is stored. Bodies over 16 KiB get
+413. Partial submissions are kept and later ones merge into them. Phase 1 has no
+identity-verification vendor: the status becomes `ACCEPTED` as soon as all seven fields are
+stored and valid; nothing checks that the identity is real. Use test identities only. The data
+is in the `kyc_customers` table; field values are never logged.
+
+`POST /orders` for a `kyc_required` plan needs the token too: without a valid one it answers 401;
+if the account's status is not `ACCEPTED` it answers 403 and creates no order:
+
+```json
+{"code":"kyc_required","error":"this plan needs an accepted identity: complete SEP-12 KYC at KYC_SERVER from /.well-known/stellar.toml"}
+```
+
+The order stores the account (column `kyc_account`). Plans without the flag ignore the header.
+Browsers may call `/auth`, `/kyc/*` and `stellar.toml` from any origin
+(`Access-Control-Allow-Origin: *`, no credentials); other routes have no CORS headers.
+
+Locally, with the server running:
+
+```sh
+make testnet-kyc                    # NEEDS_INFO with seven fields, then ACCEPTED
+make testnet-kyc ARGS=-partial      # sends three fields: NEEDS_INFO with the four missing
+make testnet-kyc ARGS=-delete       # deletes USER's identity
+TOKEN=$(cd backend && go run ./cmd/testnet-kyc -print-token | sed -n 's/^token: //p')
+curl -s -X POST localhost:8080/orders -H "Authorization: Bearer $TOKEN" -d '{"plan_id":"jp-20gb-30d"}'
+make testnet-pay ORDER=<id>
+```
+
+Each `make testnet-kyc` run first deletes `USER`'s stored identity, so it always starts from
+`NEEDS_INFO`. It reads `PUBLIC_URL` like the server does.
+
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `backend/` | Go HTTP API. Entry points: `cmd/server`, `cmd/testnet-setup`, `cmd/testnet-pay`. Packages in `internal/`: `supplier` (plan catalogue and ordering, a fixed fake until we have supplier credentials), `orders` (pricing, SQLite storage, payment matching rules), `watcher` (follows Horizon), `fulfil` (supplier orders and refunds), `testnet` (shared testnet constants). |
+| `backend/` | Go HTTP API. Entry points: `cmd/server`, `cmd/testnet-setup`, `cmd/testnet-pay`, `cmd/testnet-kyc`. Packages in `internal/`: `supplier` (plan catalogue and ordering, a fixed fake until we have supplier credentials), `orders` (pricing, SQLite storage, payment matching rules), `watcher` (follows Horizon), `fulfil` (supplier orders and refunds), `auth` (SEP-10 and session tokens), `kyc` (SEP-12 customers), `testnet` (shared testnet constants). |
 | `web/` | Vite + React + TypeScript app. |
 | `contracts/` | Cargo workspace of Soroban contracts: `balance/`, see [Balance contract](#balance-contract). |
 | `.github/workflows/` | CI. |

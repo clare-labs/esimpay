@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -65,8 +67,8 @@ func run() error {
 	return nil
 }
 
-// loadKeys returns one keypair per name, in order. Missing keys are generated and
-// appended to path; existing lines are never rewritten.
+// loadKeys returns one keypair per name, in order. Missing keys, and the server's SEP-10
+// SIGNING_SECRET and JWT_SECRET, are generated and appended to path; existing lines are never rewritten.
 func loadKeys(path string) ([]*keypair.Full, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -91,6 +93,15 @@ func loadKeys(path string) ([]*keypair.Full, error) {
 			fmt.Fprintf(&added, "%s=%s\n", variable, kp.Seed())
 		}
 		keys = append(keys, kp)
+	}
+	// The signing key's account never needs to exist on the network.
+	if _, ok := values["SIGNING_SECRET"]; !ok {
+		fmt.Fprintf(&added, "SIGNING_SECRET=%s\n", keypair.MustRandom().Seed())
+	}
+	if _, ok := values["JWT_SECRET"]; !ok {
+		b := make([]byte, 32)
+		rand.Read(b)
+		fmt.Fprintf(&added, "JWT_SECRET=%s\n", hex.EncodeToString(b))
 	}
 	if added.Len() == 0 {
 		return keys, nil

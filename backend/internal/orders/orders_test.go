@@ -73,11 +73,11 @@ func TestOrderLifecycle(t *testing.T) {
 	s := openStore(t)
 	now := time.Now()
 
-	a, err := s.Create(ctx, "jp-1gb-7d", Price(450, 15), 15*time.Minute, now)
+	a, err := s.Create(ctx, "jp-1gb-7d", "", Price(450, 15), 15*time.Minute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Create(ctx, "jp-1gb-7d", Price(450, 15), 15*time.Minute, now)
+	b, err := s.Create(ctx, "jp-1gb-7d", "", Price(450, 15), 15*time.Minute, now)
 	if err != nil {
 		t.Fatal(err)
 	}

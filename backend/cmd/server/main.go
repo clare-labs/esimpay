@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
+	"github.com/clare-labs/esimpay/backend/internal/auth"
 	"github.com/clare-labs/esimpay/backend/internal/fulfil"
+	"github.com/clare-labs/esimpay/backend/internal/kyc"
 	"github.com/clare-labs/esimpay/backend/internal/orders"
 	"github.com/clare-labs/esimpay/backend/internal/supplier"
 	"github.com/clare-labs/esimpay/backend/internal/testnet"
@@ -63,12 +66,28 @@ func run() error {
 	if port == "" {
 		port = "8080"
 	}
+	signer, err := keypair.ParseFull(os.Getenv("SIGNING_SECRET"))
+	if err != nil {
+		return errors.New("SIGNING_SECRET is not a valid Stellar secret key: run `make testnet-setup` to add it to backend/" + testnet.EnvFile)
+	}
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if len(jwtSecret) < 32 {
+		return errors.New("JWT_SECRET must be at least 32 characters: run `make testnet-setup` to add it to backend/" + testnet.EnvFile)
+	}
+	publicURL, err := parsePublicURL(os.Getenv("PUBLIC_URL"))
+	if err != nil {
+		return err
+	}
 
 	store, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	kycStore, err := kyc.NewStore(store.DB())
+	if err != nil {
+		return err
+	}
 
 	sup := supplier.New()
 	a := &api{
@@ -78,6 +97,19 @@ func run() error {
 		ttl:      time.Duration(ttl) * time.Minute,
 		merchant: merchant.Address(),
 		now:      time.Now,
+		kyc:      kycStore,
+		auth: &auth.Server{
+			Signer:        signer,
+			Passphrase:    testnet.Passphrase,
+			HomeDomain:    publicURL.Host,
+			WebAuthDomain: publicURL.Host,
+			Issuer:        publicURL.String() + "/auth",
+			Secret:        []byte(jwtSecret),
+			Accounts:      &horizonclient.Client{HorizonURL: testnet.HorizonURL, HTTP: &http.Client{Timeout: 10 * time.Second}},
+			ChallengeTTL:  auth.ChallengeTTL,
+			Now:           time.Now,
+		},
+		toml: stellarTOML(publicURL.String(), signer.Address()),
 	}
 	srv := &http.Server{
 		Addr:              ":" + port,
@@ -129,6 +161,7 @@ func run() error {
 	if plans := os.Getenv("FAKE_SUPPLIER_FAIL_PLANS"); plans != "" {
 		log.Printf("fake supplier fails orders for plans %s", plans)
 	}
+	log.Printf("SEP-10 signing key %s, public URL %s", signer.Address(), publicURL)
 	log.Printf("listening on %s", srv.Addr)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -139,6 +172,27 @@ func run() error {
 	<-watched // let in-flight confirmations and fulfilments commit before the store closes
 	<-fulfilled
 	return nil
+}
+
+// parsePublicURL reads PUBLIC_URL, the base URL wallets reach this server at. Its host is the
+// SEP-10 home domain and web auth domain.
+func parsePublicURL(s string) (*url.URL, error) {
+	if s == "" {
+		s = "http://localhost:8080"
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.Fragment != "" || u.User != nil || len(u.Host)+len(" auth") > 64 {
+		return nil, fmt.Errorf("PUBLIC_URL must be a base URL like https://pay.example.com, got %q", s)
+	}
+	u.Path = ""
+	return u, nil
+}
+
+// stellarTOML is the SEP-1 file. SEP-1 asks for https URLs; plain http is for localhost only.
+func stellarTOML(base, signingKey string) string {
+	return fmt.Sprintf("NETWORK_PASSPHRASE=%q\nSIGNING_KEY=%q\nWEB_AUTH_ENDPOINT=%q\nKYC_SERVER=%q\n",
+		testnet.Passphrase, signingKey, base+"/auth", base+"/kyc")
 }
 
 func openStore() (*orders.Store, error) {

@@ -134,7 +134,7 @@ func setup(t *testing.T) *env {
 	}
 	t.Cleanup(func() { store.Close() })
 	ctx := context.Background()
-	o, err := store.Create(ctx, "jp-1gb-7d", orders.Price(450, 15), 15*time.Minute, time.Now())
+	o, err := store.Create(ctx, "jp-1gb-7d", "", orders.Price(450, 15), 15*time.Minute, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
