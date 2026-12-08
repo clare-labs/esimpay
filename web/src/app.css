@@ -101,7 +101,7 @@ fieldset {
   padding: var(--s-4);
   display: grid;
   gap: var(--s-4);
-  grid-template-areas: 'account' 'buy' 'signer' 'activity';
+  grid-template-areas: 'account' 'buy' 'signer' 'identity' 'activity';
 }
 .account {
   grid-area: account;
@@ -112,6 +112,9 @@ fieldset {
 .signer {
   grid-area: signer;
 }
+.identity {
+  grid-area: identity;
+}
 .activity {
   grid-area: activity;
 }
@@ -120,8 +123,8 @@ fieldset {
     padding: var(--s-6) var(--s-5);
     column-gap: var(--s-6);
     grid-template-columns: minmax(320px, 380px) minmax(0, 1fr);
-    grid-template-rows: auto auto 1fr;
-    grid-template-areas: 'account buy' 'signer buy' 'activity buy';
+    grid-template-rows: auto auto auto 1fr;
+    grid-template-areas: 'account buy' 'signer buy' 'identity buy' 'activity buy';
     align-items: start;
   }
   .buy {
@@ -407,6 +410,112 @@ fieldset {
   max-width: 64ch;
 }
 
+/* Identity */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+}
+.panel-head h2:focus {
+  outline: none;
+}
+.test-tag {
+  padding: 1px var(--s-2);
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in oklab, var(--c-warn) 45%, var(--c-surface));
+  background: color-mix(in oklab, var(--c-warn) 10%, var(--c-surface));
+  color: var(--c-warn);
+  font-size: var(--t-xs);
+  font-weight: 620;
+}
+.small {
+  font-size: var(--t-sm);
+}
+.identity-empty {
+  display: grid;
+  gap: var(--s-3);
+  padding: var(--s-4);
+  border: 1px dashed var(--c-line-strong);
+  border-radius: var(--r-md);
+  font-size: var(--t-sm);
+  color: var(--c-ink-2);
+}
+.identity-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3) var(--s-4);
+}
+.identity-actions .button {
+  min-height: 44px;
+  padding: 0 var(--s-4);
+}
+.identity-list {
+  display: grid;
+  border-top: 1px solid var(--c-line);
+  font-size: var(--t-sm);
+}
+.identity-list > div {
+  display: grid;
+  grid-template-columns: minmax(0, 11em) minmax(0, 1fr);
+  gap: var(--s-3);
+  padding: var(--s-2) 0;
+  border-bottom: 1px solid var(--c-line);
+}
+.identity-list dt {
+  color: var(--c-ink-2);
+}
+.identity-list dd {
+  font-weight: 560;
+  overflow-wrap: anywhere;
+}
+.masked {
+  letter-spacing: 0.12em;
+  color: var(--c-ink-2);
+}
+.text-link.danger {
+  color: var(--c-danger);
+}
+.identity-form {
+  display: grid;
+  gap: var(--s-3);
+}
+.form-field {
+  display: grid;
+  gap: var(--s-1);
+}
+.form-field label {
+  font-size: var(--t-sm);
+  font-weight: 620;
+}
+.field-hint {
+  font-size: var(--t-xs);
+  color: var(--c-ink-2);
+}
+.form-field input,
+.form-field select {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font: inherit;
+}
+.form-field.invalid input,
+.form-field.invalid select {
+  border-color: var(--c-danger);
+  box-shadow: inset 0 0 0 1px var(--c-danger);
+}
+.field-error {
+  font-size: var(--t-sm);
+  font-weight: 560;
+  color: var(--c-danger);
+}
+
 /* Confirmation sheet: a bottom sheet on phones, a centred dialog on wide screens */
 
 .sheet {
@@ -447,6 +556,20 @@ fieldset {
 .sheet h2 {
   font-size: var(--t-lg);
   font-weight: 650;
+}
+.sheet-lede {
+  color: var(--c-ink-2);
+  text-wrap: pretty;
+}
+.sheet-note {
+  font-size: var(--t-sm);
+  color: var(--c-ink-2);
+}
+.consent-facts > div {
+  grid-template-columns: minmax(0, 9.5em) minmax(0, 1fr);
+}
+.consent-value {
+  overflow-wrap: anywhere;
 }
 .sheet-amount {
   font-size: var(--t-lg);

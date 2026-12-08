@@ -309,6 +309,7 @@ Each rejection is a distinct `Error` variant. `open`, `charge` and `close` publi
   browser (kept in `localStorage`), funds it with Friendbot, adds the USDC trustline, buys test USDC
   with test XLM on the testnet DEX, and embeds the checkout. It pays after its own confirmation
   sheet, with the built-in key or with Varial (formerly Freighter) through `@stellar/freighter-api`.
+  It also holds an optional test identity (see [Identity checks](#identity-checks-in-the-checkout)).
   Source: `web/src/App.tsx`, `web/src/wallet/`.
 
 Both are testnet only: the Horizon URL, network passphrase and Circle's testnet USDC issuer are
@@ -331,8 +332,8 @@ is not part of `make check` because one test uses the real testnet:
 
 | Project | What it does |
 | --- | --- |
-| `live` | Creates and funds a wallet, tops up USDC, buys a plan and waits for `paid`. Needs network and the backend on :8080. Prints the order id, payment hash and every host contacted. |
-| `mobile-light`, `mobile-dark`, `desktop-light`, `desktop-dark` | The same flow against a mocked API and a mocked Horizon (no network), ending in `fulfilled` (the QR is decoded and compared with the `lpa`), `refunded` and `expired`; plus reload resume, a keyboard-only purchase and the embedding test with hostile host CSS (`web/e2e/fixtures/embed.html`). |
+| `live` | Creates and funds a wallet, tops up USDC, buys a plan and waits for `paid` (and checks that it made no `/auth` or `/kyc` request). `kyc-live.spec.ts` buys the ID-check plan `kr-10gb-30d` three ways: (a) identity saved in the wallet, nothing typed; (b) no identity, the form; (c) a partial identity, only the missing fields asked. Each checks the order (plan, `paid` or later, Horizon), signs in itself to read `ACCEPTED`, and that identity values went only to `KYC_SERVER` and the token reached no storage or console line. Needs network and the backend on :8080. Prints the order id, payment hash and every host contacted. |
+| `mobile-light`, `mobile-dark`, `desktop-light`, `desktop-dark` | The same flow against a mocked API and a mocked Horizon (no network), ending in `fulfilled` (the QR is decoded and compared with the `lpa`), `refunded` and `expired`; plus reload resume, a keyboard-only purchase and the embedding test with hostile host CSS (`web/e2e/fixtures/embed.html`). `kyc-mocked.spec.ts` covers the identity states against mocked SEP-1/10/12 endpoints (real challenges signed by a throwaway key): empty and filled identity, sign-in and consent sheets, shared confirmation, the form and a field error, declining, a cancelled sign-in, an expired token, a reload, a keyboard-only form run, and the wallet refusing a payment passed as a challenge. |
 
 Each main state is screenshotted at 390x844 and 1280x800 in light and dark into
 `web/e2e-screenshots/<project>/` (git ignores it) and scanned with axe; serious or critical
@@ -372,3 +373,64 @@ The module keeps the open order id (and the transaction hash once paid) in `loca
 `esim-pay-checkout:order:<api-base>`, so a reload resumes the order instead of offering a second
 payment. After `expires_at` it stops offering payment. The font, Instrument Sans (SIL OFL, licence
 in `web/src/fonts/`), is bundled; the module loads nothing from third parties.
+
+### Identity checks in the checkout
+
+Plans with `kyc_required` need an identity check (see [Identity (KYC)](#identity-kyc)). The
+module does it with the host wallet over SEP-10 and SEP-12 and never holds keys or stores identity
+data. The host adds two functions and the account next to `pay`:
+
+```js
+const checkout = document.querySelector('esim-pay-checkout')
+checkout.account = 'G...' // the Stellar account the wallet signs in with
+checkout.signChallenge = async ({ transaction, networkPassphrase, serverSigningKey, homeDomain }) => {
+  // Check it is a SEP-10 challenge, for example with the SDK:
+  //   WebAuth.readChallengeTx(transaction, serverSigningKey, networkPassphrase, homeDomain, homeDomain)
+  // and that its client account is yours. Refuse anything else. Ask the person, then sign it.
+  return signedTransactionXdr
+}
+checkout.shareKyc = async ({ requested, recipient }) => {
+  // requested: [{ name: 'first_name', description: 'Given or first name' }, ...] (SEP-9 names)
+  // recipient: the KYC_SERVER URL the values will be sent to
+  // Ask the person; return the stored values you have for the requested names, or null.
+  return { first_name: 'Test', last_name: 'Traveller' }
+}
+```
+
+| Property / attribute | |
+| --- | --- |
+| `account` | The `G...` account for `GET /auth?account=`. |
+| `signChallenge` (property only) | Signs a SEP-10 challenge. `serverSigningKey` is the toml's `SIGNING_KEY`; `homeDomain` is the host (with port) of its `WEB_AUTH_ENDPOINT`, used as both home domain and web auth domain; `networkPassphrase` is testnet. Before signing, the wallet must check that the transaction is a valid challenge: signed by `serverSigningKey`, sequence number 0, only `manageData` operations, `<homeDomain> auth` as the first key, valid time bounds, for its own account, on testnet. A payment dressed up as a challenge must be refused. Reject (throw) when the person declines; the message is shown. |
+| `shareKyc` (property only) | Optional. Resolves with a map of SEP-9 name to value for the requested fields the wallet stores and the person agreed to share (some or all), or `null` when they decline or nothing is stored. Other names and empty values are ignored. |
+
+Without `signChallenge` and `account`, ID-check plans stay blocked with the explanation, as before.
+With `signChallenge` only, the module always asks with its own form.
+
+The flow after the person picks an ID-check plan (step indicator: Destination, Plan, Identity,
+Payment, eSIM): the module reads `stellar.toml` from `api-base`, gets a challenge, has the wallet
+sign it and gets a token, then reads `GET /kyc/customer`. `ACCEPTED` goes straight to review. On
+`NEEDS_INFO` it calls `shareKyc` with the missing fields and sends what comes back with `PUT
+/kyc/customer`; if that makes the status `ACCEPTED` it says which details the wallet shared (names,
+not values). Anything still missing (nothing stored, only some, or declined) gets a form built from
+the server's field list, with client checks matching the server's rules and server errors shown on
+their field. Then `POST /orders` with the token and the payment as before. The token lives in memory
+only: a `401` signs in again once without an error, a reload returns to the identity step (only the
+plan id is kept, in `sessionStorage`), where the person signs in again. Identity values go only to the toml's
+`KYC_SERVER` and are never logged. Plans without the flag never sign in.
+
+The demo wallet implements both: `signChallenge` checks the challenge with
+`web/src/wallet/sep10.ts` (`WebAuth.readChallengeTx` plus the account and network) before it shows
+a sign-in sheet, then signs with the built-in key or through Varial. Its **Identity** panel stores a
+test identity (the seven fields, all optional) in `localStorage` under `esim-demo-wallet:identity`,
+next to the test key, masked until revealed, with edit, delete and "Fill with sample test
+identity". `shareKyc` shows a consent sheet naming where the details go and each field with its
+value; Share returns only the requested fields it has, Decline returns `null`. Three paths to try:
+
+1. **Stored identity:** fill the sample identity, pick South Korea, 10 GB: sign in, share, done; you
+   type nothing.
+2. **No identity:** delete it (or use a fresh wallet): after sign-in the checkout shows the form for
+   all seven fields.
+3. **Partial identity:** save only some fields with Edit: the consent sheet lists those and names the
+   rest, and the form asks only for the missing ones.
+
+Use test data only; nothing checks that an identity is real.

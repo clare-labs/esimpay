@@ -2,29 +2,37 @@ import { StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import tokens from '../shared/tokens.css?inline'
 import { registerFont } from '../shared/font'
-import type { PayFunction } from './api'
+import type { PayFunction, ShareKycFunction, SignChallengeFunction } from './api'
 import { Checkout, type Theme } from './Checkout'
 import styles from './checkout.css?inline'
 
 export const TAG = 'esim-pay-checkout'
 
 /**
- * `<esim-pay-checkout api-base="https://…" theme="auto" accent="#0b6e66">`, plus the `pay` property.
+ * `<esim-pay-checkout api-base="https://…" account="G…" theme="auto" accent="#0b6e66">`, plus the
+ * `pay`, `signChallenge` and `shareKyc` properties.
  * Everything renders in a shadow root: host styles cannot reach in and ours cannot leak out.
  */
 export class EsimPayCheckout extends HTMLElement {
-  static observedAttributes = ['api-base', 'theme', 'accent']
+  static observedAttributes = ['api-base', 'account', 'theme', 'accent']
 
   #root: Root | null = null
   #pay: PayFunction | undefined
+  #signChallenge: SignChallengeFunction | undefined
+  #shareKyc: ShareKycFunction | undefined
 
   constructor() {
     super()
-    // A `pay` set before the element was defined lands on the instance and would shadow the setter.
-    if (Object.hasOwn(this, 'pay')) {
-      const value = (this as { pay?: PayFunction }).pay
-      delete (this as { pay?: PayFunction }).pay
-      this.#pay = value
+    // A property set before the element was defined lands on the instance and would shadow the setter.
+    for (const name of ['pay', 'signChallenge', 'shareKyc'] as const) {
+      if (Object.hasOwn(this, name)) {
+        const value = (this as Record<string, unknown>)[name]
+        delete (this as Record<string, unknown>)[name]
+        const fn = typeof value === 'function' ? value : undefined
+        if (name === 'pay') this.#pay = fn as PayFunction | undefined
+        else if (name === 'signChallenge') this.#signChallenge = fn as SignChallengeFunction | undefined
+        else this.#shareKyc = fn as ShareKycFunction | undefined
+      }
     }
   }
 
@@ -34,6 +42,29 @@ export class EsimPayCheckout extends HTMLElement {
   set pay(fn: PayFunction | undefined) {
     this.#pay = typeof fn === 'function' ? fn : undefined
     this.#render()
+  }
+
+  get signChallenge() {
+    return this.#signChallenge
+  }
+  set signChallenge(fn: SignChallengeFunction | undefined) {
+    this.#signChallenge = typeof fn === 'function' ? fn : undefined
+    this.#render()
+  }
+
+  get shareKyc() {
+    return this.#shareKyc
+  }
+  set shareKyc(fn: ShareKycFunction | undefined) {
+    this.#shareKyc = typeof fn === 'function' ? fn : undefined
+    this.#render()
+  }
+
+  get account() {
+    return this.getAttribute('account') ?? ''
+  }
+  set account(value: string) {
+    this.setAttribute('account', value)
   }
 
   get apiBase() {
@@ -93,7 +124,15 @@ export class EsimPayCheckout extends HTMLElement {
     }
     this.#root.render(
       <StrictMode>
-        <Checkout apiBase={this.apiBase} pay={this.#pay} theme={this.theme} accent={this.accent || undefined} />
+        <Checkout
+          apiBase={this.apiBase}
+          pay={this.#pay}
+          signChallenge={this.#signChallenge}
+          shareKyc={this.#shareKyc}
+          account={this.account || undefined}
+          theme={this.theme}
+          accent={this.accent || undefined}
+        />
       </StrictMode>,
     )
   }
@@ -115,9 +154,12 @@ declare module 'react' {
     interface IntrinsicElements {
       'esim-pay-checkout': DetailedHTMLProps<HTMLAttributes<EsimPayCheckout>, EsimPayCheckout> & {
         'api-base'?: string
+        account?: string
         theme?: Theme
         accent?: string
         pay?: PayFunction
+        signChallenge?: SignChallengeFunction
+        shareKyc?: ShareKycFunction
       }
     }
   }

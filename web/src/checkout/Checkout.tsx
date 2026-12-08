@@ -1,7 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ApiError, createApi, paymentRequest, type Order, type OrderStatus, type PayFunction, type Plan } from './api'
+import {
+  ApiError,
+  createApi,
+  paymentRequest,
+  TESTNET_PASSPHRASE,
+  type Order,
+  type OrderStatus,
+  type PayFunction,
+  type Plan,
+  type ShareKycFunction,
+  type SignChallengeFunction,
+} from './api'
 import { accentTokens } from './color'
 import { Countries } from './Countries'
+import { Identity, SignInError, type Authed, type Session } from './Identity'
 import { ErrorBox, Skeleton } from './parts'
 import { Plans } from './Plans'
 import { Review } from './Review'
@@ -12,11 +24,21 @@ export type Theme = 'light' | 'dark' | 'auto'
 export interface CheckoutProps {
   apiBase: string
   pay?: PayFunction
+  /** With `account`, lets plans that need an ID check be bought: the wallet signs the SEP-10 challenge. */
+  signChallenge?: SignChallengeFunction
+  /** Optional: the wallet shares identity details it stores, with the person's consent. */
+  shareKyc?: ShareKycFunction
+  /** The Stellar account (G...) the wallet signs in with. */
+  account?: string
   theme?: Theme
   accent?: string
 }
 
-type View = { step: 'countries' } | { step: 'plans'; country: string } | { step: 'review'; planId: string }
+type View =
+  | { step: 'countries' }
+  | { step: 'plans'; country: string }
+  | { step: 'identity'; planId: string; autoStart: boolean }
+  | { step: 'review'; planId: string }
 
 interface Stored {
   id: string
@@ -27,6 +49,24 @@ const POLL_MS = 3000
 // The watcher may confirm a payment whose ledger closed just before expiry a little after it.
 const LATE_CONFIRMATION_MS = 60_000
 const STEPS = ['Destination', 'Plan', 'Payment', 'eSIM']
+const STEPS_WITH_ID = ['Destination', 'Plan', 'Identity', 'Payment', 'eSIM']
+
+// Which plan's identity step is open, so a reload comes back to it. Never the token.
+function readIdentityStep(key: string) {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+function writeIdentityStep(key: string, planId: string | null) {
+  try {
+    if (planId) sessionStorage.setItem(key, planId)
+    else sessionStorage.removeItem(key)
+  } catch {
+    // Storage blocked: a reload starts over, which is safe.
+  }
+}
 
 function readStored(key: string): Stored | null {
   try {
@@ -58,13 +98,20 @@ function useNow(active: boolean) {
   return now
 }
 
-export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps) {
+export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme = 'auto', accent }: CheckoutProps) {
   const api = useMemo(() => createApi(apiBase), [apiBase])
   const storageKey = `esim-pay-checkout:order:${apiBase}`
+  const identityKey = `esim-pay-checkout:identity:${apiBase}`
+  const kycReady = !!signChallenge && !!account && /^G[A-Z2-7]{55}$/.test(account)
+  // The SEP-10 token lives in memory only.
+  const session = useRef<Session | null>(null)
 
   const [catalogue, setCatalogue] = useState<{ plans: Plan[] | null; error: string | null }>({ plans: null, error: null })
   const [catalogueLoad, setCatalogueLoad] = useState(0)
-  const [view, setView] = useState<View>({ step: 'countries' })
+  const [view, setView] = useState<View>(() => {
+    const planId = readStored(storageKey) ? null : readIdentityStep(identityKey)
+    return planId ? { step: 'identity', planId, autoStart: false } : { step: 'countries' }
+  })
   const [order, setOrder] = useState<Order | null>(null)
   const [txHash, setTxHash] = useState<string | null>(null)
   const [resume, setResume] = useState<'idle' | 'loading' | 'error'>(() => (readStored(storageKey) ? 'loading' : 'idle'))
@@ -152,6 +199,44 @@ export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps
     headingRef.current?.focus()
   }, [screenKey])
 
+  useEffect(() => writeIdentityStep(identityKey, view.step === 'identity' ? view.planId : null), [identityKey, view])
+
+  async function signIn(): Promise<Session> {
+    if (!signChallenge || !account) throw new SignInError('This wallet can’t sign in.')
+    const info = session.current?.info ?? (await api.stellarInfo())
+    const challenge = await api.challenge(info, account)
+    if (challenge.network_passphrase !== TESTNET_PASSPHRASE) throw new Error('eSIM Pay sent a sign-in request for another network.')
+    let signed: unknown
+    try {
+      signed = await signChallenge({
+        transaction: challenge.transaction,
+        networkPassphrase: challenge.network_passphrase,
+        serverSigningKey: info.signingKey,
+        homeDomain: info.homeDomain,
+      })
+    } catch (e) {
+      throw new SignInError(message(e))
+    }
+    if (typeof signed !== 'string' || !signed) throw new SignInError('The wallet did not return a signed sign-in request.')
+    const { token } = await api.token(info, signed)
+    const fresh = { account, info, token }
+    session.current = fresh
+    return fresh
+  }
+
+  const authed: Authed = async (fn) => {
+    const held = session.current
+    const current = held && held.account === account ? held : await signIn()
+    try {
+      return await fn(current)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) throw e
+      // The token expired mid-flow: sign in again, once, without bothering the person with an error.
+      session.current = null
+      return fn(await signIn())
+    }
+  }
+
   function startOver() {
     writeStored(storageKey, null)
     setOrder(null)
@@ -169,11 +254,16 @@ export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps
     let current = order
     try {
       if (!current || current.plan_id !== plan.id) {
-        current = await api.createOrder(plan.id)
+        current = plan.kyc_required ? await authed((s) => api.createOrder(plan.id, s.token)) : await api.createOrder(plan.id)
         writeStored(storageKey, { id: current.id })
         setOrder(current)
       }
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'kyc_required') {
+        setView({ step: 'identity', planId: plan.id, autoStart: true })
+        setPaying(false)
+        return
+      }
       setPayError(`The order couldn’t be created. ${message(e)}`)
       setPaying(false)
       return
@@ -194,8 +284,19 @@ export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps
 
   const plans = catalogue.plans
   const plan = order ? plans?.find((p) => p.id === order.plan_id) : undefined
+  const flowPlanId = screen === 'status' ? order?.plan_id : 'planId' in view ? view.planId : undefined
+  const steps = plans?.find((p) => p.id === flowPlanId)?.kyc_required ? STEPS_WITH_ID : STEPS
+  const payStep = steps.indexOf('Payment')
   const stepIndex =
-    screen === 'countries' ? 0 : screen === 'plans' ? 1 : screen === 'review' || status === 'pending' || status === 'paid' ? 2 : 3
+    screen === 'countries'
+      ? 0
+      : screen === 'plans'
+        ? 1
+        : screen === 'identity'
+          ? 2
+          : screen === 'review' || status === 'pending' || status === 'paid'
+            ? payStep
+            : payStep + 1
 
   const announcement =
     screen === 'status'
@@ -241,10 +342,43 @@ export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps
         country={view.country}
         plans={plans}
         onBack={() => setView({ step: 'countries' })}
-        onPick={(p) => setView({ step: 'review', planId: p.id })}
+        kycReady={kycReady}
+        onPick={(p) => setView(p.kyc_required ? { step: 'identity', planId: p.id, autoStart: true } : { step: 'review', planId: p.id })}
         headingRef={headingRef}
       />
     )
+  } else if (view.step === 'identity') {
+    const idPlan = plans?.find((p) => p.id === view.planId)
+    body =
+      idPlan && kycReady ? (
+        <Identity
+          api={api}
+          plan={idPlan}
+          autoStart={view.autoStart}
+          authed={authed}
+          shareKyc={shareKyc}
+          onAccepted={() => setView({ step: 'review', planId: idPlan.id })}
+          onBack={() => setView({ step: 'plans', country: idPlan.country })}
+          headingRef={headingRef}
+        />
+      ) : idPlan ? (
+        <ErrorBox title="This wallet can’t do identity checks" message="Plans marked “ID check required” can’t be bought here.">
+          <button type="button" className="link" onClick={() => setView({ step: 'plans', country: idPlan.country })}>
+            Back to plans
+          </button>
+        </ErrorBox>
+      ) : catalogue.error ? (
+        <ErrorBox
+          title="Plans didn’t load"
+          message={catalogue.error}
+          onRetry={() => {
+            setCatalogue({ plans: null, error: null })
+            setCatalogueLoad((n) => n + 1)
+          }}
+        />
+      ) : (
+        <Skeleton rows={2} label="Loading your plan" />
+      )
   } else if (view.step === 'review') {
     const reviewPlan = plans?.find((p) => p.id === view.planId)
     body = reviewPlan ? (
@@ -301,7 +435,7 @@ export function Checkout({ apiBase, pay, theme = 'auto', accent }: CheckoutProps
             eSIM Pay
           </p>
           <ol className="steps" aria-label="Checkout steps">
-            {STEPS.map((label, i) => (
+            {steps.map((label, i) => (
               <li
                 key={label}
                 className={i < stepIndex ? 'done' : i === stepIndex ? 'current' : undefined}

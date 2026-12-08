@@ -59,6 +59,9 @@ test('creates and funds a wallet, tops up USDC and pays for an eSIM on testnet',
   expect(tx.memo).toBe(order.memo)
   console.log(`order status: ${order.status}, memo ${order.memo}, Horizon successful: ${tx.successful}`)
 
+  // A plan without the ID-check mark never signs in or touches the KYC server.
+  expect(requests.map((r) => r.url).filter((u) => /\/auth\b|\/kyc\/|stellar\.toml/.test(new URL(u).pathname))).toEqual([])
+
   // Only our hosts were contacted, and the test key's secret never left the browser storage.
   const hosts = [...new Set(requests.map((r) => new URL(r.url).host))].sort()
   console.log(`hosts contacted: ${hosts.join(', ')}`)

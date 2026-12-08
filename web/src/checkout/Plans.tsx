@@ -8,6 +8,8 @@ import { BackButton } from './parts'
 export function Plans({ headingRef, ...props }: {
   country: string
   plans: Plan[]
+  /** The host can sign in and so do identity checks; otherwise those plans are blocked. */
+  kycReady: boolean
   onBack: () => void
   onPick: (plan: Plan) => void
   headingRef: Ref<HTMLHeadingElement>
@@ -18,6 +20,7 @@ export function Plans({ headingRef, ...props }: {
     .sort((a, b) => a.data_mb - b.data_mb)
   const name = plans[0]?.country_name ?? props.country
   const anyKyc = plans.some((p) => p.kyc_required)
+  const blocked = (p: Plan) => p.kyc_required && !props.kycReady
 
   return (
     <section aria-labelledby={`${ids}-h`}>
@@ -37,7 +40,7 @@ export function Plans({ headingRef, ...props }: {
                 type="button"
                 className="row plan"
                 onClick={() => props.onPick(p)}
-                disabled={p.kyc_required}
+                disabled={blocked(p)}
                 aria-describedby={p.kyc_required ? `${ids}-kyc` : undefined}
                 data-plan={p.id}
               >
@@ -57,7 +60,7 @@ export function Plans({ headingRef, ...props }: {
                 <span className="plan-price">
                   {price} <span className="plan-unit">USDC</span>
                 </span>
-                {!p.kyc_required && <NextIcon />}
+                {!blocked(p) && <NextIcon />}
               </button>
             </li>
           )
@@ -66,8 +69,9 @@ export function Plans({ headingRef, ...props }: {
       {anyKyc && (
         <p id={`${ids}-kyc`} className="footnote">
           <IdIcon />
-          Plans marked “ID check required” need identity verification, which this wallet can’t do yet, so they can’t be
-          bought here.
+          {props.kycReady
+            ? 'Plans marked “ID check required” ask you to sign in with your wallet and confirm your identity before you pay.'
+            : 'Plans marked “ID check required” need identity verification, which this wallet can’t do yet, so they can’t be bought here.'}
         </p>
       )}
     </section>

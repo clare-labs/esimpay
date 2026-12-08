@@ -54,7 +54,8 @@ export function focusedName(page: Page) {
     let el = document.activeElement
     while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
     if (!el) return ''
-    if (el instanceof HTMLInputElement) return `input:${el.placeholder}`
+    if (el instanceof HTMLInputElement) return `input:${el.placeholder || el.labels?.[0]?.textContent || ''}`
+    if (el instanceof HTMLSelectElement) return `select:${el.labels?.[0]?.textContent ?? ''}`
     return (el.getAttribute('aria-label') || el.textContent || '').trim()
   })
 }

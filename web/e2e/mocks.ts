@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
-import { Keypair } from '@stellar/stellar-sdk'
+import { Keypair, Networks, WebAuth } from '@stellar/stellar-sdk'
+import { FIELD_META, KYC_FIELDS, validateField } from '../src/shared/kyc'
 
 const USDC_ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
 const MERCHANT = 'GB35QRA35C5GCI6BXP4XTISOQGCFYVEBVZGYGWKZLCW6SVI2IH367ETA'
@@ -153,4 +154,63 @@ export async function mockWallet(page: Page, state: { txHash: string | null }) {
     return route.fulfill({ status: 404, json: { status: 404, title: 'Resource Missing' } })
   })
   return address
+}
+
+const SEP = 'http://localhost:4173/mock-sep'
+export const KYC_SERVER = `${SEP}/kyc`
+
+/**
+ * Stand-ins for the API's stellar.toml, SEP-10 /auth and SEP-12 /kyc/customer, on the page's own
+ * origin. Challenges are real ones signed by a throwaway server key, so the wallet's checks run.
+ */
+export async function mockKyc(page: Page, options: { expireFirstToken?: boolean } = {}) {
+  const server = Keypair.random()
+  const state = { customer: {} as Record<string, string>, puts: [] as Record<string, string>[], tokens: 0, signIns: 0 }
+
+  await page.route('**/api/.well-known/stellar.toml', (route) =>
+    route.fulfill({
+      contentType: 'text/plain',
+      body: [
+        'NETWORK_PASSPHRASE="Test SDF Network ; September 2015"',
+        `SIGNING_KEY="${server.publicKey()}"`,
+        `WEB_AUTH_ENDPOINT="${SEP}/auth"`,
+        `KYC_SERVER="${KYC_SERVER}"`,
+      ].join('\n'),
+    }),
+  )
+  await page.route(`${SEP}/auth**`, async (route) => {
+    const req = route.request()
+    if (req.method() === 'GET') {
+      const account = new URL(req.url()).searchParams.get('account')!
+      const transaction = WebAuth.buildChallengeTx(server, account, 'localhost:4173', 900, Networks.TESTNET, 'localhost:4173')
+      return route.fulfill({ json: { transaction, network_passphrase: Networks.TESTNET } })
+    }
+    state.signIns++
+    return route.fulfill({ json: { token: `mock-token-${++state.tokens}` } })
+  })
+  await page.route(`${SEP}/kyc/customer`, async (route) => {
+    const req = route.request()
+    const auth = req.headers()['authorization'] ?? ''
+    if (!auth.startsWith('Bearer mock-token-') || (options.expireFirstToken && auth === 'Bearer mock-token-1')) {
+      return route.fulfill({ status: 401, json: { error: 'token expired' } })
+    }
+    if (req.method() === 'PUT') {
+      const body = req.postDataJSON() as Record<string, string>
+      state.puts.push(body)
+      for (const [k, v] of Object.entries(body)) {
+        if (!FIELD_META[k]) return route.fulfill({ status: 400, json: { error: `field "${k}" is not collected` } })
+        if (validateField(k, v)) return route.fulfill({ status: 400, json: { error: `${k} is not valid` } })
+      }
+      Object.assign(state.customer, body)
+      return route.fulfill({ status: 202, json: { id: 'cust-1' } })
+    }
+    const fields = Object.fromEntries(
+      KYC_FIELDS.filter((n) => !state.customer[n]).map((n) => [
+        n,
+        { type: n === 'birth_date' ? 'date' : 'string', description: FIELD_META[n].label, choices: FIELD_META[n].choices },
+      ]),
+    )
+    return route.fulfill({ json: Object.keys(fields).length ? { status: 'NEEDS_INFO', fields } : { status: 'ACCEPTED' } })
+  })
+  return state
 }
