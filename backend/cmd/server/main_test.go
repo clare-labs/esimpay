@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -155,6 +157,78 @@ func TestErrors(t *testing.T) {
 		do(t, a, c.method, c.path, c.body, c.status, &body)
 		if body["error"] == "" {
 			t.Errorf("%s %s: no error message", c.method, c.path)
+		}
+	}
+}
+
+func TestOrderStatuses(t *testing.T) {
+	a, now := newAPI(t)
+	ctx := context.Background()
+	oldFields := []string{"id", "plan_id", "amount_usdc", "asset_code", "asset_issuer", "pay_to", "memo_type", "memo",
+		"status", "created_at", "expires_at", "payment_tx_hash", "payer"}
+	// paid creates and pays an order, then moves it to state through the refunding state if needed.
+	paid := func(n int, state string, set func(*orders.Order)) string {
+		var created orderJSON
+		do(t, a, "POST", "/orders", `{"plan_id":"jp-1gb-7d"}`, http.StatusCreated, &created)
+		o, _ := a.store.Get(ctx, created.ID)
+		p := &orders.Payment{OperationID: fmt.Sprint("op", n), TxHash: fmt.Sprint("tx", n), Successful: true, From: "GUSER", To: merchant,
+			AssetCode: testnet.USDCCode, AssetIssuer: testnet.USDCIssuer, Amount: o.Amount, MemoType: "text", Memo: o.Memo, ClosedAt: *now}
+		if _, reason, err := a.store.Apply(ctx, merchant, p, fmt.Sprint(n)); err != nil || reason != "" {
+			t.Fatalf("Apply = %q, %v", reason, err)
+		}
+		o, _ = a.store.Get(ctx, o.ID)
+		from := ""
+		if state == orders.StatusRefunded || state == orders.StatusRefundFailed {
+			o.State = orders.StateRefunding
+			if err := a.store.Update(ctx, o, ""); err != nil {
+				t.Fatal(err)
+			}
+			from = orders.StateRefunding
+		}
+		if state != "" {
+			o.State = state
+			set(&o)
+			if err := a.store.Update(ctx, o, from); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return o.ID
+	}
+	ids := map[string]string{
+		"paid": paid(1, "", nil),
+		"refunding": paid(2, orders.StateRefunding, func(o *orders.Order) {
+			o.RefundTx, o.Reason = "rtx-pending", "supplier: out of stock"
+		}),
+		"fulfilled": paid(3, orders.StatusFulfilled, func(o *orders.Order) {
+			o.SupplierOrderID, o.ICCID, o.LPA = "S1", "89010000000000000001", "LPA:1$smdp.test$CODE"
+		}),
+		"refunded":      paid(4, orders.StatusRefunded, func(o *orders.Order) { o.RefundTx = "rtx" }),
+		"refund_failed": paid(5, orders.StatusRefundFailed, func(o *orders.Order) { o.RefundTx, o.Reason = "rtx-failed", "op_no_trust" }),
+	}
+	for name, want := range map[string]struct {
+		status string
+		extra  map[string]any
+	}{
+		"paid":          {"paid", nil},
+		"refunding":     {"paid", nil},
+		"fulfilled":     {"fulfilled", map[string]any{"esim": map[string]any{"supplier_order_id": "S1", "iccid": "89010000000000000001", "lpa": "LPA:1$smdp.test$CODE"}}},
+		"refunded":      {"refunded", map[string]any{"refund_tx_hash": "rtx"}},
+		"refund_failed": {"refund_failed", map[string]any{"refund_error": "op_no_trust"}},
+	} {
+		var got map[string]any
+		do(t, a, "GET", "/orders/"+ids[name], "", http.StatusOK, &got)
+		if got["status"] != want.status || len(got) != len(oldFields)+len(want.extra) {
+			t.Errorf("%s: %v", name, got)
+		}
+		for _, f := range oldFields {
+			if _, ok := got[f]; !ok {
+				t.Errorf("%s: no %s", name, f)
+			}
+		}
+		for k, v := range want.extra {
+			if !reflect.DeepEqual(got[k], v) {
+				t.Errorf("%s: %s = %v, want %v", name, k, got[k], v)
+			}
 		}
 	}
 }

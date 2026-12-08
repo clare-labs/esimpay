@@ -44,16 +44,36 @@ type Order struct {
 	ExpiresAt time.Time
 	PaidTx    string // empty until paid
 	PaidFrom  string
+	Paid      int64 // USDC stroops credited by the payment; can exceed Amount
+
+	// Set by fulfilment once paid.
+	State           string // "", StateRefunding, StatusFulfilled, StatusRefunded or StatusRefundFailed
+	SupplierOrderID string
+	ICCID           string
+	LPA             string
+	RefundTx        string // hash of the refund transaction, stored before it is submitted
+	RefundEnvelope  string // its signed XDR
+	RefundExpires   int64  // its max time, unix seconds
+	RefundAttempts  int    // refund transactions built so far
+	Reason          string // why the supplier or the refund failed
 }
 
 const (
-	StatusPending = "pending"
-	StatusPaid    = "paid"
-	StatusExpired = "expired"
+	StatusPending      = "pending"
+	StatusPaid         = "paid"
+	StatusExpired      = "expired"
+	StatusFulfilled    = "fulfilled"
+	StatusRefunded     = "refunded"
+	StatusRefundFailed = "refund_failed"
+	// StateRefunding is a paid order the supplier could not fill whose refund is not confirmed
+	// yet. Its status is still paid.
+	StateRefunding = "refunding"
 )
 
 func (o Order) Status(now time.Time) string {
 	switch {
+	case o.State != "" && o.State != StateRefunding:
+		return o.State
 	case o.PaidTx != "":
 		return StatusPaid
 	case !now.Before(o.ExpiresAt):
@@ -93,6 +113,23 @@ CREATE TABLE IF NOT EXISTS cursors (
 	cursor  TEXT NOT NULL
 );`
 
+// Columns added to orders after its first release. Adding them one by one keeps existing databases.
+var addedColumns = []string{
+	"paid_amount INTEGER NOT NULL DEFAULT 0",
+	"state TEXT NOT NULL DEFAULT ''",
+	"supplier_order_id TEXT NOT NULL DEFAULT ''",
+	"iccid TEXT NOT NULL DEFAULT ''",
+	"lpa TEXT NOT NULL DEFAULT ''",
+	"refund_tx TEXT NOT NULL DEFAULT ''",
+	"refund_envelope TEXT NOT NULL DEFAULT ''",
+	"refund_expires INTEGER NOT NULL DEFAULT 0",
+	"refund_attempts INTEGER NOT NULL DEFAULT 0",
+	"fail_reason TEXT NOT NULL DEFAULT ''",
+}
+
+const columns = `id, plan_id, amount, memo, created_at, expires_at, paid_tx, paid_from, paid_amount, state,
+	supplier_order_id, iccid, lpa, refund_tx, refund_envelope, refund_expires, refund_attempts, fail_reason`
+
 // Open opens or creates the database at path and its schema.
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
@@ -103,6 +140,12 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create schema: %w", err)
+	}
+	for _, c := range addedColumns {
+		if _, err := db.Exec(`ALTER TABLE orders ADD COLUMN ` + c); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			db.Close()
+			return nil, fmt.Errorf("add column %s: %w", c, err)
+		}
 	}
 	return &Store{db}, nil
 }
@@ -135,18 +178,57 @@ type querier interface {
 }
 
 func get(ctx context.Context, q querier, column, value string) (Order, error) {
-	var o Order
-	var created, expires int64
-	var paidTx, paidFrom sql.NullString
-	err := q.QueryRowContext(ctx,
-		`SELECT id, plan_id, amount, memo, created_at, expires_at, paid_tx, paid_from FROM orders WHERE `+column+` = ?`, value).
-		Scan(&o.ID, &o.PlanID, &o.Amount, &o.Memo, &created, &expires, &paidTx, &paidFrom)
+	o, err := scan(q.QueryRowContext(ctx, `SELECT `+columns+` FROM orders WHERE `+column+` = ?`, value))
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, ErrNotFound
 	}
+	return o, err
+}
+
+func scan(row interface{ Scan(...any) error }) (Order, error) {
+	var o Order
+	var created, expires int64
+	var paidTx, paidFrom sql.NullString
+	err := row.Scan(&o.ID, &o.PlanID, &o.Amount, &o.Memo, &created, &expires, &paidTx, &paidFrom, &o.Paid, &o.State,
+		&o.SupplierOrderID, &o.ICCID, &o.LPA, &o.RefundTx, &o.RefundEnvelope, &o.RefundExpires, &o.RefundAttempts, &o.Reason)
 	o.CreatedAt, o.ExpiresAt = time.Unix(created, 0), time.Unix(expires, 0)
 	o.PaidTx, o.PaidFrom = paidTx.String, paidFrom.String
 	return o, err
+}
+
+// Unfinished returns the paid orders that are neither fulfilled nor done refunding, oldest first.
+func (s *Store) Unfinished(ctx context.Context) ([]Order, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM orders
+		WHERE paid_tx IS NOT NULL AND state IN ('', ?) ORDER BY created_at, id`, StateRefunding)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Order
+	for rows.Next() {
+		o, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, o)
+	}
+	return list, rows.Err()
+}
+
+// Update stores the fulfilment fields of o, provided the order is still in state from.
+func (s *Store) Update(ctx context.Context, o Order, from string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE orders SET state = ?, supplier_order_id = ?, iccid = ?, lpa = ?,
+		refund_tx = ?, refund_envelope = ?, refund_expires = ?, refund_attempts = ?, fail_reason = ?
+		WHERE id = ? AND state = ? AND paid_tx IS NOT NULL`,
+		o.State, o.SupplierOrderID, o.ICCID, o.LPA, o.RefundTx, o.RefundEnvelope, o.RefundExpires, o.RefundAttempts, o.Reason,
+		o.ID, from)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("order %s is not paid in state %q", o.ID, from)
+	}
+	return nil
 }
 
 // Cursor returns the stored Horizon paging token for account, or "" if none.
@@ -232,8 +314,8 @@ func (s *Store) Apply(ctx context.Context, merchant string, p *Payment, cursor s
 		case "":
 			orderID = order.ID
 			// The UNIQUE paid_tx and paid_op columns stop a payment from confirming twice.
-			res, err := tx.ExecContext(ctx, `UPDATE orders SET paid_tx = ?, paid_op = ?, paid_from = ? WHERE id = ? AND paid_tx IS NULL`,
-				p.TxHash, p.OperationID, p.From, order.ID)
+			res, err := tx.ExecContext(ctx, `UPDATE orders SET paid_tx = ?, paid_op = ?, paid_from = ?, paid_amount = ? WHERE id = ? AND paid_tx IS NULL`,
+				p.TxHash, p.OperationID, p.From, p.Amount, order.ID)
 			if err != nil {
 				return "", "", err
 			}

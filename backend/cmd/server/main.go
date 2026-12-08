@@ -16,6 +16,7 @@ import (
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
+	"github.com/clare-labs/esimpay/backend/internal/fulfil"
 	"github.com/clare-labs/esimpay/backend/internal/orders"
 	"github.com/clare-labs/esimpay/backend/internal/supplier"
 	"github.com/clare-labs/esimpay/backend/internal/testnet"
@@ -69,8 +70,9 @@ func run() error {
 	}
 	defer store.Close()
 
+	sup := supplier.New()
 	a := &api{
-		supplier: supplier.New(),
+		supplier: sup,
 		store:    store,
 		markup:   markup,
 		ttl:      time.Duration(ttl) * time.Minute,
@@ -100,6 +102,19 @@ func run() error {
 		w.Run(ctx)
 		close(watched)
 	}()
+	f := &fulfil.Worker{
+		Store:    store,
+		Supplier: sup,
+		Horizon:  &horizonclient.Client{HorizonURL: testnet.HorizonURL, HTTP: &http.Client{Timeout: time.Minute}},
+		Merchant: merchant,
+		Poll:     3 * time.Second,
+		Backoff:  time.Second,
+	}
+	fulfilled := make(chan struct{})
+	go func() {
+		f.Run(ctx)
+		close(fulfilled)
+	}()
 
 	done := make(chan error, 1)
 	go func() {
@@ -111,6 +126,9 @@ func run() error {
 	}()
 
 	log.Printf("merchant account %s, markup %d%%, order TTL %d min", merchant.Address(), markup, ttl)
+	if plans := os.Getenv("FAKE_SUPPLIER_FAIL_PLANS"); plans != "" {
+		log.Printf("fake supplier fails orders for plans %s", plans)
+	}
 	log.Printf("listening on %s", srv.Addr)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -118,7 +136,8 @@ func run() error {
 	if err := <-done; err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	<-watched // let an in-flight confirmation commit before the store closes
+	<-watched // let in-flight confirmations and fulfilments commit before the store closes
+	<-fulfilled
 	return nil
 }
 

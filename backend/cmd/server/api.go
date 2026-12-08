@@ -49,6 +49,15 @@ type orderJSON struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 	PaymentTx    string    `json:"payment_tx_hash,omitempty"`
 	PaymentPayer string    `json:"payer,omitempty"`
+	ESIM         *esimJSON `json:"esim,omitempty"`
+	RefundTx     string    `json:"refund_tx_hash,omitempty"`
+	RefundError  string    `json:"refund_error,omitempty"`
+}
+
+type esimJSON struct {
+	SupplierOrderID string `json:"supplier_order_id"`
+	ICCID           string `json:"iccid"`
+	LPA             string `json:"lpa"`
 }
 
 func (a *api) handler() http.Handler {
@@ -130,13 +139,22 @@ func (a *api) getOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) orderJSON(o orders.Order) orderJSON {
-	return orderJSON{
+	j := orderJSON{
 		ID: o.ID, PlanID: o.PlanID, AmountUSDC: orders.FormatAmount(o.Amount),
 		AssetCode: testnet.USDCCode, AssetIssuer: testnet.USDCIssuer, PayTo: a.merchant,
 		MemoType: "text", Memo: o.Memo, Status: o.Status(a.now()),
 		CreatedAt: o.CreatedAt.UTC(), ExpiresAt: o.ExpiresAt.UTC(),
 		PaymentTx: o.PaidTx, PaymentPayer: o.PaidFrom,
 	}
+	switch j.Status {
+	case orders.StatusFulfilled:
+		j.ESIM = &esimJSON{o.SupplierOrderID, o.ICCID, o.LPA}
+	case orders.StatusRefunded:
+		j.RefundTx = o.RefundTx
+	case orders.StatusRefundFailed:
+		j.RefundError = o.Reason
+	}
+	return j
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
