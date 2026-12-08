@@ -535,7 +535,7 @@ value; Share returns only the requested fields it has, Decline returns `null`. T
 
 1. **Stored identity:** fill the sample identity, pick South Korea, 10 GB: sign in, share, done; you
    type nothing.
-2. **No identity:** delete it (or use a fresh wallet): after sign-in the checkout shows the form for
+2. **No identity:** use a fresh wallet (deleting the identity is not enough once the account has passed the check, because the server remembers it): after sign-in the checkout shows the form for
    all seven fields.
 3. **Partial identity:** save only some fields with Edit: the consent sheet lists those and names the
    rest, and the form asks only for the missing ones.

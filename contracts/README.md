@@ -18,7 +18,7 @@ contracts/scripts/demo-testnet.sh --user-close  # early user close rejected, the
 They need `make`, `curl`, `jq`, the Rust toolchain and the Stellar CLI the root `Makefile`
 selects (it is fetched if needed).
 
-- MERCHANT is the contract's operator. After deploying, commit the new `testnet.json`.
+- MERCHANT is the contract's operator. The deploy script rewrites `deployments/testnet.json`; commit it only when you mean to replace the shared deployment, otherwise restore it and set `BALANCE_CONTRACT_ID`.
 - The demo moves real testnet USDC: USER pays MERCHANT 0.75 USDC per default run and 0.1 USDC per
   `--user-close` run, and needs 5 USDC to open a plan.
 - The demo checks balances exactly, so do not run two at once with the same accounts.
