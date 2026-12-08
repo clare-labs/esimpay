@@ -22,14 +22,36 @@ Linux builds of the Stellar CLI also need the `libdbus-1` and `libudev` runtime 
 | `make check` | Everything CI runs: Go format, vet and test; web install, lint, typecheck, test and build; contract format, test and wasm build. |
 | `make dev-backend` | Runs the API on `PORT` (default 8080). |
 | `make dev-web` | Installs web dependencies and runs the Vite dev server. It proxies `/api/*` to `http://localhost:8080/*`. |
+| `make testnet-setup` | Prepares the Stellar testnet accounts below. Needs network access. |
 
 `check-backend`, `check-web` and `check-contracts` run one part of `check`.
+
+## Testnet accounts
+
+`make testnet-setup` prepares two accounts on Stellar testnet and prints their public keys,
+balances and explorer links:
+
+| Account | What it gets |
+| --- | --- |
+| `MERCHANT` | XLM from Friendbot and a USDC trustline. |
+| `USER` | XLM from Friendbot, a USDC trustline and at least 100 USDC. |
+
+The USDC is Circle's testnet asset, issuer
+`GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`
+([Circle's list](https://developers.circle.com/stablecoins/usdc-contract-addresses)).
+`USER` buys it with its own XLM on the testnet DEX. If the DEX has no liquidity, send USDC to
+`USER` from [Circle's faucet](https://faucet.circle.com) and run the target again.
+
+The secret keys are in `backend/.env.testnet` as `MERCHANT_SECRET` and `USER_SECRET` (variable
+names in `backend/.env.example`). Git ignores the file; never commit it. Running the target again
+reuses the keys and only does what is missing, so it also restores the accounts after a testnet
+reset. Delete the file to start with new accounts.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `backend/` | Go HTTP API, standard library only. Entry point: `cmd/server`. |
+| `backend/` | Go HTTP API. Entry points: `cmd/server` (standard library only), `cmd/testnet-setup` (Stellar Go SDK). |
 | `web/` | Vite + React + TypeScript app. |
 | `contracts/` | Cargo workspace of Soroban contracts. `balance/` is a placeholder. |
 | `.github/workflows/` | CI. |

@@ -1,4 +1,4 @@
-.PHONY: check check-backend check-web check-contracts dev-backend dev-web
+.PHONY: check check-backend check-web check-contracts dev-backend dev-web testnet-setup
 
 # soroban-sdk 30 only builds with stellar-cli 30+. An older or missing system CLI is left
 # alone and a pinned copy is fetched under contracts/target/ instead.
@@ -38,6 +38,9 @@ $(STELLAR_LOCAL):
 
 dev-backend:
 	cd backend && go run ./cmd/server
+
+testnet-setup:
+	cd backend && go run ./cmd/testnet-setup
 
 dev-web:
 	cd web && pnpm install --frozen-lockfile && pnpm dev
