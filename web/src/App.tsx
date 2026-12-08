@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { PayFunction, PaymentRequest } from './checkout/api'
+import type { ChallengeRequest, PayFunction, PaymentRequest, ShareKycFunction, SignChallengeFunction } from './checkout/api'
 import { formatAmount, shortKey } from './checkout/format'
 import { ConfirmSheet } from './wallet/ConfirmSheet'
+import { ConsentSheet } from './wallet/ConsentSheet'
+import { forgetIdentity, loadIdentity, pickShared, saveIdentity } from './wallet/identity'
+import { IdentityPanel } from './wallet/IdentityPanel'
+import { readChallenge } from './wallet/sep10'
+import { SignInSheet } from './wallet/SignInSheet'
 import { connectFreighter, freighterInstalled, freighterSigner } from './wallet/freighter'
+import type { Transaction } from '@stellar/stellar-sdk'
 import {
   accountState,
   addUsdcTrustline,
@@ -33,6 +39,21 @@ interface Pending {
   reject: (e: Error) => void
 }
 
+interface PendingSignIn {
+  request: ChallengeRequest
+  tx: Transaction
+  account: string
+  resolve: (signedXdr: string) => void
+  reject: (e: Error) => void
+}
+
+interface PendingShare {
+  recipient: string
+  values: Record<string, string>
+  missing: string[]
+  resolve: (values: Record<string, string> | null) => void
+}
+
 export function App() {
   const [keypair, setKeypair] = useState(loadKeypair)
   const [account, setAccount] = useState<AccountState | null>(null)
@@ -44,6 +65,9 @@ export function App() {
   const [freighter, setFreighter] = useState<Freighter>({ state: 'checking' })
   const [signer, setSigner] = useState<'key' | 'freighter'>('key')
   const [pending, setPending] = useState<Pending | null>(null)
+  const [pendingSignIn, setPendingSignIn] = useState<PendingSignIn | null>(null)
+  const [pendingShare, setPendingShare] = useState<PendingShare | null>(null)
+  const [identity, setIdentity] = useState(loadIdentity)
   const [reload, setReload] = useState(0)
   const address = keypair?.publicKey() ?? null
 
@@ -131,6 +155,7 @@ export function App() {
         ? { address: keypair.publicKey(), label: 'Built-in test key', sign: keySigner(keypair), balance: account?.usdc ?? null }
         : null
   const hasPayer = !!payer
+  const payerAddress = payer?.address
 
   // The checkout calls this; it resolves once the person confirms and the payment is submitted.
   const pay = useCallback<PayFunction>(
@@ -165,6 +190,62 @@ export function App() {
   function cancelPayment() {
     pending?.reject(new Error('You cancelled the payment.'))
     setPending(null)
+  }
+
+  // The checkout calls this to sign in (SEP-10). Anything that is not a valid challenge for this
+  // account is refused before the person even sees it.
+  const signChallenge = useCallback<SignChallengeFunction>(
+    (request) =>
+      new Promise((resolve, reject) => {
+        let tx: Transaction
+        try {
+          if (!payerAddress) throw new Error('Set up the test wallet first.')
+          tx = readChallenge(request, payerAddress)
+        } catch (e) {
+          reject(e)
+          return
+        }
+        setPendingSignIn({ request, tx, account: payerAddress, resolve, reject })
+      }),
+    [payerAddress],
+  )
+
+  async function approveSignIn() {
+    if (!pendingSignIn) return
+    try {
+      if (!payer || payer.address !== pendingSignIn.account) throw new Error('The signing account changed. Try again.')
+      const signed = await payer.sign(pendingSignIn.tx)
+      pendingSignIn.resolve(signed.toXDR())
+    } catch (e) {
+      pendingSignIn.reject(e instanceof Error ? e : new Error(message(e)))
+    } finally {
+      setPendingSignIn(null)
+    }
+  }
+
+  function cancelSignIn() {
+    pendingSignIn?.reject(new Error('You cancelled the sign-in.'))
+    setPendingSignIn(null)
+  }
+
+  // The checkout calls this for identity details. Nothing leaves without the person's consent.
+  const shareKyc = useCallback<ShareKycFunction>(
+    ({ requested, recipient }) =>
+      new Promise((resolve) => {
+        const names = Array.isArray(requested) ? requested.map((r) => r?.name).filter((n) => typeof n === 'string') : []
+        const values = pickShared(identity, names)
+        if (!values) {
+          resolve(null)
+          return
+        }
+        setPendingShare({ recipient: String(recipient), values, missing: names.filter((n) => !(n in values)), resolve })
+      }),
+    [identity],
+  )
+
+  function answerShare(share: boolean) {
+    pendingShare?.resolve(share ? pendingShare.values : null)
+    setPendingShare(null)
   }
 
   const ready = !!account?.exists && account.usdc !== null
@@ -265,7 +346,14 @@ export function App() {
           <h2 id="buy-h" className="section-title">
             Buy eSIM
           </h2>
-          <esim-pay-checkout api-base="/api" theme="auto" pay={pay} />
+          <esim-pay-checkout
+            api-base="/api"
+            theme="auto"
+            account={payerAddress}
+            pay={pay}
+            signChallenge={signChallenge}
+            shareKyc={shareKyc}
+          />
         </section>
 
         <section className="panel signer" aria-labelledby="signer-h">
@@ -308,6 +396,15 @@ export function App() {
           )}
         </section>
 
+        <IdentityPanel
+          identity={identity}
+          onSave={(next) => setIdentity(saveIdentity(next))}
+          onDelete={() => {
+            forgetIdentity()
+            setIdentity({})
+          }}
+        />
+
         <section className="panel activity" aria-labelledby="activity-h">
           <h2 id="activity-h" className="section-title">
             Recent payments
@@ -343,6 +440,24 @@ export function App() {
           balance={payer.balance}
           onConfirm={confirmPayment}
           onCancel={cancelPayment}
+        />
+      )}
+      {pendingSignIn && payer && (
+        <SignInSheet
+          homeDomain={pendingSignIn.request.homeDomain}
+          account={pendingSignIn.account}
+          accountLabel={payer.label}
+          onApprove={approveSignIn}
+          onCancel={cancelSignIn}
+        />
+      )}
+      {pendingShare && (
+        <ConsentSheet
+          recipient={pendingShare.recipient}
+          values={pendingShare.values}
+          missing={pendingShare.missing}
+          onShare={() => answerShare(true)}
+          onDecline={() => answerShare(false)}
         />
       )}
     </div>

@@ -54,6 +54,9 @@ test('the embedded checkout keeps its own styles and leaves the host page alone'
 
   // And it works: the host's pay function is called and the result shows up.
   await checkout.getByRole('button', { name: /^Japan/ }).click()
+  // This host sets only `pay`: no sign-in, so plans that need an ID check stay blocked.
+  await expect(checkout.getByRole('button', { name: /20 GB.*ID check required/ })).toBeDisabled()
+  await expect(checkout.getByText('which this wallet can’t do yet')).toBeVisible()
   await checkout.getByRole('button', { name: /^1 GB for 7 days/ }).click()
   const pay = checkout.getByRole('button', { name: 'Pay 5.18 USDC' })
   expect((await pay.evaluate((b) => getComputedStyle(b).backgroundColor))).toBe('rgb(11, 110, 102)')

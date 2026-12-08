@@ -113,7 +113,8 @@
   list-style: none;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(min-content, 1fr);
   gap: var(--s-2);
   font-size: var(--t-xs);
   color: var(--c-ink-2);
@@ -722,6 +723,10 @@ h4 {
   color: var(--c-ink-2);
   border: 1px solid var(--c-line);
 }
+.result-mark-success {
+  background: color-mix(in oklab, var(--c-success) 14%, var(--c-surface));
+  color: var(--c-success);
+}
 .result-mark-danger {
   background: color-mix(in oklab, var(--c-danger) 12%, var(--c-surface));
   color: var(--c-danger);
@@ -842,6 +847,120 @@ h4 {
 .install li::marker {
   color: var(--c-ink);
   font-weight: 650;
+}
+
+/* Identity check */
+
+.notice-warn {
+  background: color-mix(in oklab, var(--c-warn) 10%, var(--c-surface));
+  border: 1px solid color-mix(in oklab, var(--c-warn) 45%, var(--c-surface));
+}
+.notice-warn > .icon {
+  color: var(--c-warn);
+}
+.working {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  min-height: 52px;
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-md);
+  font-weight: 560;
+}
+.working .spinner {
+  flex: none;
+}
+.shared-list {
+  display: grid;
+  border: 1px solid var(--c-line);
+  border-radius: var(--r-md);
+}
+.shared-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  min-height: 44px;
+  padding: var(--s-2) var(--s-4);
+  font-weight: 560;
+}
+.shared-list li + li {
+  border-top: 1px solid var(--c-line);
+}
+.shared-list .icon,
+.kyc-form .footnote .icon {
+  color: var(--c-success);
+}
+.kyc-form {
+  display: grid;
+  gap: var(--s-4);
+}
+.field {
+  display: grid;
+  gap: var(--s-1);
+}
+.field label {
+  font-size: var(--t-sm);
+  font-weight: 620;
+}
+.field-hint {
+  font-size: var(--t-sm);
+  color: var(--c-ink-2);
+}
+.field input,
+.field select {
+  width: 100%;
+  min-width: 0;
+  height: 48px;
+  padding: 0 var(--s-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font: inherit;
+}
+.field select {
+  appearance: none;
+  padding-right: 40px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position:
+    calc(100% - 22px) 50%,
+    calc(100% - 17px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+.field input:disabled,
+.field select:disabled {
+  background-color: var(--c-surface-2);
+  color: var(--c-ink-2);
+}
+.field-invalid input,
+.field-invalid select {
+  border-color: var(--c-danger);
+  box-shadow: inset 0 0 0 1px var(--c-danger);
+}
+.field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-1);
+  font-size: var(--t-sm);
+  font-weight: 560;
+  color: var(--c-danger);
+}
+.field-error .icon {
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+}
+@container (min-width: 520px) {
+  .kyc-form {
+    grid-template-columns: 1fr 1fr;
+    column-gap: var(--s-4);
+  }
+  .kyc-form > :not(.field-half) {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

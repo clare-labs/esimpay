@@ -38,7 +38,8 @@ test('buys an eSIM and shows a QR code that decodes to the activation string', a
 
   await checkout(page).getByRole('button', { name: /^Japan/ }).click()
   await expect(checkout(page).getByRole('heading', { name: 'Japan' })).toBeVisible()
-  await expect(checkout(page).getByRole('button', { name: /20 GB.*ID check required/ })).toBeDisabled()
+  // The demo wallet can sign in and share identity details, so ID-check plans are selectable here.
+  await expect(checkout(page).getByRole('button', { name: /20 GB.*ID check required/ })).toBeEnabled()
   await expectNoHorizontalScroll(page)
   await shot(page, info, '03-plan-list')
   await expectAccessible(page, 'plan list')
