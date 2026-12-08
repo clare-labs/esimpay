@@ -1,0 +1,43 @@
+.PHONY: check check-backend check-web check-contracts dev-backend dev-web
+
+# soroban-sdk 30 only builds with stellar-cli 30+. An older or missing system CLI is left
+# alone and a pinned copy is fetched under contracts/target/ instead.
+STELLAR_VERSION := 30.0.1
+STELLAR_SHA256 := 48c70074020e09af0a3ebbd2bf62d53c9aec47935e49a112d3cd90fb4e37658f
+STELLAR_ARCHIVE := stellar-cli-$(STELLAR_VERSION)-x86_64-unknown-linux-gnu.tar.gz
+STELLAR_LOCAL := $(CURDIR)/contracts/target/tools/stellar-$(STELLAR_VERSION)/stellar
+STELLAR ?= $(shell stellar --version 2>/dev/null | grep -qE '^stellar [3-9][0-9]\.' && echo stellar || echo $(STELLAR_LOCAL))
+
+check: check-backend check-web check-contracts
+
+# gofmt comes from the toolchain go.mod selects, not whichever is first on PATH.
+check-backend:
+	cd backend && out="$$("$$(go env GOROOT)/bin/gofmt" -l .)" && { [ -z "$$out" ] || { echo "gofmt needed: $$out"; exit 1; }; }
+	cd backend && go vet ./...
+	cd backend && go test ./...
+
+check-web:
+	cd web && pnpm install --frozen-lockfile
+	cd web && pnpm lint
+	cd web && pnpm typecheck
+	cd web && pnpm test
+	cd web && pnpm build
+
+check-contracts: $(filter $(STELLAR_LOCAL),$(STELLAR))
+	cd contracts && cargo fmt --check
+	cd contracts && cargo test --locked
+	cd contracts && "$(STELLAR)" contract build --locked
+
+# shortcut: only Linux x86_64 is fetched; elsewhere install stellar-cli 30+ yourself.
+$(STELLAR_LOCAL):
+	@[ "$$(uname -sm)" = "Linux x86_64" ] || { echo "install stellar-cli $(STELLAR_VERSION) or newer"; exit 1; }
+	mkdir -p $(@D)
+	curl -fsSL -o $(@D)/$(STELLAR_ARCHIVE) https://github.com/stellar/stellar-cli/releases/download/v$(STELLAR_VERSION)/$(STELLAR_ARCHIVE)
+	echo "$(STELLAR_SHA256)  $(@D)/$(STELLAR_ARCHIVE)" | sha256sum -c -
+	tar xzf $(@D)/$(STELLAR_ARCHIVE) -C $(@D)
+
+dev-backend:
+	cd backend && go run ./cmd/server
+
+dev-web:
+	cd web && pnpm install --frozen-lockfile && pnpm dev

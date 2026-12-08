@@ -1,0 +1,45 @@
+# Development
+
+eSIM Pay is testnet only for now. The product brief is in [`readme.md`](../readme.md).
+
+## Prerequisites
+
+| Tool | Version | Notes |
+| --- | --- | --- |
+| Go | 1.27.4 | Any Go 1.21+ with `GOTOOLCHAIN=auto` (the default) downloads it from `backend/go.mod`. |
+| Node.js | 26 | |
+| pnpm | 10 (`web/package.json` pins 10.13.1) | |
+| Rust | stable, tested with 1.98.1 | `rustup target add wasm32v1-none`, plus the `rustfmt` component. |
+| Stellar CLI | 30.0.1 | `soroban-sdk` 30 needs CLI 30+. On Linux x86_64, `make check` fetches a checksum-pinned copy into `contracts/target/tools/` if yours is older or missing. |
+| make, curl | | |
+
+Linux builds of the Stellar CLI also need the `libdbus-1` and `libudev` runtime libraries.
+
+## Make targets
+
+| Target | What it does |
+| --- | --- |
+| `make check` | Everything CI runs: Go format, vet and test; web install, lint, typecheck, test and build; contract format, test and wasm build. |
+| `make dev-backend` | Runs the API on `PORT` (default 8080). |
+| `make dev-web` | Installs web dependencies and runs the Vite dev server. It proxies `/api/*` to `http://localhost:8080/*`. |
+
+`check-backend`, `check-web` and `check-contracts` run one part of `check`.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `backend/` | Go HTTP API, standard library only. Entry point: `cmd/server`. |
+| `web/` | Vite + React + TypeScript app. |
+| `contracts/` | Cargo workspace of Soroban contracts. `balance/` is a placeholder. |
+| `.github/workflows/` | CI. |
+| `docs/` | Developer documentation. |
+
+## TypeScript 7 and linting
+
+`tsc` is TypeScript 7. `typescript-eslint` does not support it yet, so `web/.pnpmfile.cjs` gives only
+the lint packages TypeScript 6. Remove that file once `typescript-eslint` accepts TypeScript 7.
+
+## Contract test snapshots
+
+`cargo test` writes `test_snapshots/` next to each contract. They are ignored by git for now.
