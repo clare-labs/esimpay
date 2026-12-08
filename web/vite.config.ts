@@ -11,5 +11,7 @@ export default defineConfig({
       },
     },
   },
-  test: { environment: 'jsdom' },
+  // The demo wallet bundles the Stellar SDK (~600 kB); the embeddable checkout bundle does not.
+  build: { chunkSizeWarningLimit: 800 },
+  test: { environment: 'jsdom', include: ['src/**/*.test.{ts,tsx}'] },
 })

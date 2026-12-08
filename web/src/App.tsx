@@ -1,18 +1,406 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import type { PayFunction, PaymentRequest } from './checkout/api'
+import { formatAmount, shortKey } from './checkout/format'
+import { ConfirmSheet } from './wallet/ConfirmSheet'
+import { connectFreighter, freighterInstalled, freighterSigner } from './wallet/freighter'
+import {
+  accountState,
+  addUsdcTrustline,
+  buyUsdc,
+  createKeypair,
+  fundWithFriendbot,
+  keySigner,
+  loadKeypair,
+  payRequest,
+  recentActivity,
+  validateRequest,
+  type AccountState,
+  type Activity,
+} from './wallet/stellar'
+
+const TOP_UP = '10'
+const message = (e: unknown) => (e instanceof Error && e.message ? e.message : 'Something went wrong.')
+
+type Freighter =
+  | { state: 'checking' }
+  | { state: 'absent' }
+  | { state: 'ready'; error?: string }
+  | { state: 'connected'; address: string }
+
+interface Pending {
+  request: PaymentRequest
+  resolve: (hash: string) => void
+  reject: (e: Error) => void
+}
 
 export function App() {
-  const [status, setStatus] = useState('Checking backend…')
+  const [keypair, setKeypair] = useState(loadKeypair)
+  const [account, setAccount] = useState<AccountState | null>(null)
+  const [activity, setActivity] = useState<Activity[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<{ kind: 'setup' | 'topup'; label: string } | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState('')
+  const [freighter, setFreighter] = useState<Freighter>({ state: 'checking' })
+  const [signer, setSigner] = useState<'key' | 'freighter'>('key')
+  const [pending, setPending] = useState<Pending | null>(null)
+  const [reload, setReload] = useState(0)
+  const address = keypair?.publicKey() ?? null
 
   useEffect(() => {
-    fetch('/api/healthz', { signal: AbortSignal.timeout(5000) })
-      .then((res) => setStatus(res.ok ? 'Backend is reachable' : 'Backend is unreachable'))
-      .catch(() => setStatus('Backend is unreachable'))
+    if (!address) return
+    let live = true
+    Promise.all([accountState(address), recentActivity(address).catch(() => [])]).then(
+      ([state, list]) => {
+        if (!live) return
+        setAccount(state)
+        setActivity(list)
+        setLoadError(null)
+      },
+      (e) => live && setLoadError(`Couldn’t load the wallet from Stellar testnet. ${message(e)}`),
+    )
+    return () => {
+      live = false
+    }
+  }, [address, reload])
+
+  useEffect(() => {
+    freighterInstalled().then(
+      (yes) => setFreighter(yes ? { state: 'ready' } : { state: 'absent' }),
+      () => setFreighter({ state: 'absent' }),
+    )
   }, [])
 
+  const refresh = () => setReload((n) => n + 1)
+
+  async function run(kind: 'setup' | 'topup', label: string, done: string, work: () => Promise<void>) {
+    setBusy({ kind, label })
+    setActionError(null)
+    setNotice('')
+    try {
+      await work()
+      setNotice(done)
+    } catch (e) {
+      setActionError(message(e))
+    } finally {
+      setBusy(null)
+      refresh()
+    }
+  }
+
+  function setUp() {
+    return run('setup', 'Creating the key', 'Your test wallet is ready.', async () => {
+      const kp = keypair ?? createKeypair()
+      setKeypair(kp)
+      const addr = kp.publicKey()
+      let state = await accountState(addr)
+      if (!state.exists) {
+        setBusy({ kind: 'setup', label: 'Getting test XLM from Friendbot' })
+        await fundWithFriendbot(addr)
+        state = await accountState(addr)
+      }
+      if (state.usdc === null) {
+        setBusy({ kind: 'setup', label: 'Adding USDC to the wallet' })
+        await addUsdcTrustline(addr, keySigner(kp))
+      }
+    })
+  }
+
+  function topUp() {
+    if (!keypair) return
+    return run('topup', `Buying ${TOP_UP} test USDC`, `Added ${TOP_UP} test USDC.`, async () => {
+      await buyUsdc(keypair.publicKey(), keySigner(keypair), TOP_UP)
+    })
+  }
+
+  async function connect() {
+    try {
+      const addr = await connectFreighter()
+      setFreighter({ state: 'connected', address: addr })
+      setSigner('freighter')
+    } catch (e) {
+      setFreighter({ state: 'ready', error: message(e) })
+    }
+  }
+
+
+  const payer =
+    signer === 'freighter' && freighter.state === 'connected'
+      ? { address: freighter.address, label: 'Varial account', sign: freighterSigner(freighter.address), balance: null }
+      : keypair
+        ? { address: keypair.publicKey(), label: 'Built-in test key', sign: keySigner(keypair), balance: account?.usdc ?? null }
+        : null
+  const hasPayer = !!payer
+
+  // The checkout calls this; it resolves once the person confirms and the payment is submitted.
+  const pay = useCallback<PayFunction>(
+    (request) =>
+      new Promise((resolve, reject) => {
+        try {
+          if (!hasPayer) throw new Error('Set up the test wallet first.')
+          validateRequest(request)
+        } catch (e) {
+          reject(e)
+          return
+        }
+        setPending({ request, resolve, reject })
+      }),
+    [hasPayer],
+  )
+
+  async function confirmPayment() {
+    if (!pending) return
+    try {
+      if (!payer) throw new Error('Set up the test wallet before paying.')
+      const hash = await payRequest(payer.address, payer.sign, pending.request)
+      pending.resolve(hash)
+      refresh()
+    } catch (e) {
+      pending.reject(e instanceof Error ? e : new Error(message(e)))
+    } finally {
+      setPending(null)
+    }
+  }
+
+  function cancelPayment() {
+    pending?.reject(new Error('You cancelled the payment.'))
+    setPending(null)
+  }
+
+  const ready = !!account?.exists && account.usdc !== null
+
   return (
-    <main>
-      <h1>eSIM Pay</h1>
-      <p role="status">{status}</p>
-    </main>
+    <div className="app">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <p className="wordmark">
+            <TernMark />
+            Tern
+          </p>
+          <p className="testnet-badge">Testnet demo</p>
+        </div>
+      </header>
+
+      <main className="layout">
+        <section className="panel account" aria-labelledby="account-h">
+          {!address || busy?.kind === 'setup' || (account && !ready) ? (
+            <div className="setup">
+              <h1 id="account-h">{address ? 'Finish setting up your test wallet' : 'Set up a test wallet'}</h1>
+              <p className="muted">
+                Creates a Stellar testnet key in this browser, gets test XLM from Friendbot and adds USDC to the wallet.
+                Test funds have no value.
+              </p>
+              <button type="button" className="button primary" onClick={setUp} disabled={!!busy} aria-busy={!!busy}>
+                {busy ? `${busy.label}…` : address ? 'Finish setup' : 'Create test wallet'}
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="account-head">
+                <h1 id="account-h">Test wallet</h1>
+                {address && <CopyAddress address={address} />}
+              </div>
+              {account ? (
+                <div className="balances">
+                  <p className="balance-main">
+                    <span className="figure" data-testid="usdc-balance">
+                      {formatAmount(account.usdc ?? '0')}
+                    </span>{' '}
+                    USDC
+                  </p>
+                  <p className="balance-sub">
+                    <span className="figure" data-testid="xlm-balance">
+                      {Number(account.xlm).toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    </span>{' '}
+                    XLM
+                  </p>
+                </div>
+              ) : loadError ? null : (
+                <div className="balances" aria-label="Loading balances">
+                  <span className="skeleton-line wide" />
+                  <span className="skeleton-line" />
+                </div>
+              )}
+              <div className="account-actions">
+                <button
+                  type="button"
+                  className={`button ${account && Number(account.usdc ?? 0) < 1 ? 'primary' : 'secondary'}`}
+                  onClick={topUp}
+                  disabled={!!busy || !account}
+                  aria-busy={!!busy}
+                >
+                  {busy ? `${busy.label}…` : `Add ${TOP_UP} test USDC`}
+                </button>
+                <a
+                  className="text-link"
+                  href={`https://stellar.expert/explorer/testnet/account/${address}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  View on Stellar Expert<span className="sr-only"> (opens in a new tab)</span>
+                </a>
+              </div>
+              <p className="hint">Swaps test XLM for USDC on the Stellar testnet exchange.</p>
+            </>
+          )}
+          {loadError && (
+            <p className="inline-error" role="alert">
+              {loadError}{' '}
+              <button type="button" className="text-link" onClick={refresh}>
+                Try again
+              </button>
+            </p>
+          )}
+          {actionError && (
+            <p className="inline-error" role="alert">
+              {actionError}
+            </p>
+          )}
+          <p className="sr-only" role="status">
+            {busy ? `${busy.label}…` : notice}
+          </p>
+        </section>
+
+        <section className="buy" aria-labelledby="buy-h">
+          <h2 id="buy-h" className="section-title">
+            Buy eSIM
+          </h2>
+          <esim-pay-checkout api-base="/api" theme="auto" pay={pay} />
+        </section>
+
+        <section className="panel signer" aria-labelledby="signer-h">
+          <h2 id="signer-h" className="section-title">
+            Pay with
+          </h2>
+          <fieldset className="choices">
+            <legend className="sr-only">Account that signs payments</legend>
+            <label className="choice">
+              <input type="radio" name="signer" checked={signer === 'key'} onChange={() => setSigner('key')} />
+              <span>
+                <span className="choice-title">Built-in test key</span>
+                <span className="choice-sub">Stored in this browser only</span>
+              </span>
+            </label>
+            <label className={`choice ${freighter.state === 'connected' ? '' : 'choice-off'}`}>
+              <input
+                type="radio"
+                name="signer"
+                checked={signer === 'freighter'}
+                disabled={freighter.state !== 'connected'}
+                onChange={() => setSigner('freighter')}
+                aria-describedby="freighter-note"
+              />
+              <span>
+                <span className="choice-title">Varial (formerly Freighter)</span>
+                <span className="choice-sub" id="freighter-note">
+                  {freighter.state === 'checking' && 'Looking for the extension…'}
+                  {freighter.state === 'absent' && 'Unavailable: the Varial extension isn’t installed in this browser.'}
+                  {freighter.state === 'ready' && (freighter.error ?? 'Extension found. Connect to use it.')}
+                  {freighter.state === 'connected' && `Connected: ${shortKey(freighter.address)}`}
+                </span>
+              </span>
+            </label>
+          </fieldset>
+          {freighter.state === 'ready' && (
+            <button type="button" className="button secondary" onClick={connect}>
+              Connect Varial (formerly Freighter)
+            </button>
+          )}
+        </section>
+
+        <section className="panel activity" aria-labelledby="activity-h">
+          <h2 id="activity-h" className="section-title">
+            Recent payments
+          </h2>
+          {!address ? (
+            <p className="muted">Payments show up here once the wallet is set up.</p>
+          ) : activity === null ? (
+            <p className="muted">Loading…</p>
+          ) : activity.length === 0 ? (
+            <p className="muted">No payments yet.</p>
+          ) : (
+            <ul className="activity-list">
+              {activity.map((a) => (
+                <ActivityRow key={a.id} item={a} self={address} />
+              ))}
+            </ul>
+          )}
+        </section>
+      </main>
+
+      <footer className="footer">
+        <p>
+          A sample wallet on Stellar testnet showing how a wallet embeds eSIM Pay. Keys stay in this browser. Test funds
+          have no value.
+        </p>
+      </footer>
+
+      {pending && payer && (
+        <ConfirmSheet
+          request={pending.request}
+          from={payer.address}
+          fromLabel={payer.label}
+          balance={payer.balance}
+          onConfirm={confirmPayment}
+          onCancel={cancelPayment}
+        />
+      )}
+    </div>
+  )
+}
+
+function ActivityRow({ item, self }: { item: Activity; self: string }) {
+  const swap = item.counterparty === self
+  const title = swap
+    ? `Bought ${formatAmount(item.amount)} ${item.asset}`
+    : `${item.direction === 'in' ? 'Received' : 'Sent'} ${formatAmount(item.amount)} ${item.asset}`
+  const when = new Date(item.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  return (
+    <li className={`activity-row ${item.direction}`}>
+      <svg className="activity-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+        <path
+          d={swap ? 'M4 7h11l-3-3M16 13H5l3 3' : item.direction === 'in' ? 'M10 4v11M5 10.5l5 5 5-5' : 'M10 16V5M5 9.5l5-5 5 5'}
+        />
+      </svg>
+      <span className="activity-main">
+        <a href={`https://stellar.expert/explorer/testnet/tx/${item.tx}`} target="_blank" rel="noopener noreferrer">
+          {title}
+          <span className="sr-only"> (opens in a new tab)</span>
+        </a>
+        <span className="activity-sub">
+          {swap ? 'Testnet exchange' : `${item.direction === 'in' ? 'From' : 'To'} ${shortKey(item.counterparty)}`}
+          <span aria-hidden="true">, </span>
+          <time dateTime={item.at}>{when}</time>
+        </span>
+      </span>
+    </li>
+  )
+}
+
+function CopyAddress({ address }: { address: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <p className="address-chip" data-testid="wallet-address" data-address={address}>
+      <span title={address}>{shortKey(address)}</span>
+      <button
+        type="button"
+        className="text-link"
+        onClick={() => navigator.clipboard.writeText(address).then(() => setCopied(true), () => {})}
+      >
+        {copied ? 'Copied' : 'Copy address'}
+      </button>
+      <span className="sr-only" role="status">
+        {copied ? 'Address copied' : ''}
+      </span>
+    </p>
+  )
+}
+
+function TernMark() {
+  // A tern in flight: two swept wings meeting at the body.
+  return (
+    <svg className="tern-mark" viewBox="0 0 32 20" aria-hidden="true" focusable="false">
+      <path d="M1 3c5 1 9 4 13 9 1-3 3-5 6-6l11-4c-5 5-9 8-13 10-2 1-4 3-5 6C10 11 6 6 1 3Z" fill="currentColor" />
+    </svg>
   )
 }
