@@ -45,7 +45,7 @@ different keys, deploy your own instance before running the demo.
 
 ## Latest demo run
 
-2026-12-08, contract [`CCSLXGVWKVCF5M5L75JCYFBUCNB3J255PSKJCPTIXP4ASDWL2EDIHIEB`](https://stellar.expert/explorer/testnet/contract/CCSLXGVWKVCF5M5L75JCYFBUCNB3J255PSKJCPTIXP4ASDWL2EDIHIEB).
+2026-12-08, run against an earlier deployment (the current one is in `deployments/testnet.json`), contract [`CCSLXGVWKVCF5M5L75JCYFBUCNB3J255PSKJCPTIXP4ASDWL2EDIHIEB`](https://stellar.expert/explorer/testnet/contract/CCSLXGVWKVCF5M5L75JCYFBUCNB3J255PSKJCPTIXP4ASDWL2EDIHIEB).
 
 Operator close
 
