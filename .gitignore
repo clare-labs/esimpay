@@ -11,6 +11,9 @@
 # Node
 node_modules/
 dist/
+/web/e2e-screenshots/
+/web/test-results/
+/web/playwright-report/
 
 # Rust / Soroban
 target/

@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- A host page with hostile global CSS, to prove the checkout keeps its own styles and leaks none. -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Host wallet</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        box-sizing: content-box;
+        color: red !important;
+        font-family: serif !important;
+        letter-spacing: 3px;
+        text-transform: uppercase;
+        line-height: 3;
+      }
+      html {
+        font-size: 10px;
+      }
+      button {
+        all: unset;
+        background: yellow;
+      }
+      h2,
+      p {
+        font-size: 40px;
+      }
+      :root {
+        --c-ink: lime;
+        --accent-light: lime;
+      }
+    </style>
+  </head>
+  <body>
+    <h1 id="host-title">Host wallet</h1>
+    <p id="host-text">Text that belongs to the host page.</p>
+    <esim-pay-checkout api-base="/api" theme="light"></esim-pay-checkout>
+    <script src="/esim-pay-checkout.js"></script>
+    <script>
+      document.querySelector('esim-pay-checkout').pay = async () =>
+        '0000000000000000000000000000000000000000000000000000000000000001'
+    </script>
+  </body>
+</html>

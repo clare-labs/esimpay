@@ -1,0 +1,67 @@
+/* Design tokens, shared by the demo wallet (:root) and the checkout's shadow root (.esim-root).
+   Each colour holds its light and dark value; `color-scheme` on the element picks one. */
+:root,
+.esim-root {
+  color-scheme: light dark;
+
+  --c-canvas: light-dark(#edf0f3, #0f1620);
+  --c-surface: light-dark(#ffffff, #18212d);
+  --c-surface-2: light-dark(#f5f7f9, #1f2a38);
+  --c-ink: light-dark(#172033, #e8edf3);
+  --c-ink-2: light-dark(#4a5568, #a3afbf);
+  --c-line: light-dark(#d5dbe3, #314052);
+  --c-line-strong: light-dark(#8592a3, #66768a);
+  /* Accent defaults; the checkout's `accent` attribute overrides these four inline. */
+  --accent-light: #0b6e66;
+  --accent-dark: #5fd3c3;
+  --on-accent-light: #ffffff;
+  --on-accent-dark: #0f1620;
+  --c-accent: light-dark(var(--accent-light), var(--accent-dark));
+  --c-on-accent: light-dark(var(--on-accent-light), var(--on-accent-dark));
+  --c-success: light-dark(#1e7a46, #5dd39e);
+  --c-warn: light-dark(#8a5a00, #f2b84b);
+  --c-danger: light-dark(#b3261e, #ff8a80);
+  --c-focus: light-dark(#1d4ed8, #93b4ff);
+
+  --font: 'EsimPay Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  /* Major-third scale on a 16px base; px so a host page's root font size cannot resize the module. */
+  --t-xs: 12px;
+  --t-sm: 14px;
+  --t-md: 16px;
+  --t-lg: 20px;
+  --t-xl: 25px;
+  --t-2xl: 31px;
+  --t-3xl: 39px;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+
+  --r-sm: 6px;
+  --r-md: 12px;
+  --r-lg: 20px;
+  --r-pill: 999px;
+
+  --shadow-1: 0 1px 2px light-dark(rgb(23 32 51 / 0.06), rgb(0 0 0 / 0.3)),
+    0 1px 1px light-dark(rgb(23 32 51 / 0.04), rgb(0 0 0 / 0.2));
+  --shadow-2: 0 12px 32px -12px light-dark(rgb(23 32 51 / 0.22), rgb(0 0 0 / 0.6)),
+    0 2px 6px light-dark(rgb(23 32 51 / 0.06), rgb(0 0 0 / 0.3));
+
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --d-fast: 120ms;
+  --d-base: 220ms;
+  --d-slow: 420ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  .esim-root {
+    --d-fast: 0ms;
+    --d-base: 0ms;
+    --d-slow: 0ms;
+  }
+}

@@ -180,3 +180,79 @@ the lint packages TypeScript 6. Remove that file once `typescript-eslint` accept
 | `plan(plan_id)` | | Returns the stored `Plan`. |
 
 Each rejection is a distinct `Error` variant. `open`, `charge` and `close` publish `Opened`, `Charged` and `Closed` events.
+
+## Web
+
+`web/` holds two things:
+
+- **The checkout module**, `<esim-pay-checkout>`: country, plan, review, payment and the eSIM
+  result (QR code, activation details, install steps), or a refunded, refund failed or expired state.
+  It is a custom element with React inside a shadow root, so host page CSS cannot reach in and its
+  styles cannot leak out. It never sees keys: it asks the host wallet to pay. Source: `web/src/checkout/`.
+- **The demo wallet** at `/` ("Tern", labelled Testnet demo). It creates a testnet key in the
+  browser (kept in `localStorage`), funds it with Friendbot, adds the USDC trustline, buys test USDC
+  with test XLM on the testnet DEX, and embeds the checkout. It pays after its own confirmation
+  sheet, with the built-in key or with Varial (formerly Freighter) through `@stellar/freighter-api`.
+  Source: `web/src/App.tsx`, `web/src/wallet/`.
+
+Both are testnet only: the Horizon URL, network passphrase and Circle's testnet USDC issuer are
+constants in `web/src/wallet/stellar.ts`, and the wallet refuses to sign for any other network.
+
+### Running
+
+```sh
+make testnet-setup && make dev-backend   # terminal 1, see above
+make dev-web                             # terminal 2, then open http://localhost:5173
+```
+
+`pnpm build` (part of `make check`) writes the demo app to `web/dist/` and the standalone module
+to `web/dist/esim-pay-checkout.js` (one classic script with React bundled in).
+
+### Tests
+
+`make check` runs the Vitest component tests. `make e2e` runs Playwright in headless Chromium; it
+is not part of `make check` because one test uses the real testnet:
+
+| Project | What it does |
+| --- | --- |
+| `live` | Creates and funds a wallet, tops up USDC, buys a plan and waits for `paid`. Needs network and the backend on :8080. Prints the order id, payment hash and every host contacted. |
+| `mobile-light`, `mobile-dark`, `desktop-light`, `desktop-dark` | The same flow against a mocked API and a mocked Horizon (no network), ending in `fulfilled` (the QR is decoded and compared with the `lpa`), `refunded` and `expired`; plus reload resume, a keyboard-only purchase and the embedding test with hostile host CSS (`web/e2e/fixtures/embed.html`). |
+
+Each main state is screenshotted at 390x844 and 1280x800 in light and dark into
+`web/e2e-screenshots/<project>/` (git ignores it) and scanned with axe; serious or critical
+violations fail the run. `cd web && pnpm e2e --project mobile-light` runs one project.
+
+### Embedding the checkout in a wallet
+
+```html
+<script src="https://your-cdn.example/esim-pay-checkout.js"></script>
+<esim-pay-checkout api-base="https://api.esimpay.example" theme="auto" accent="#0b6e66"></esim-pay-checkout>
+<script>
+  document.querySelector('esim-pay-checkout').pay = async (request) => {
+    // request: { destination, amount, assetCode, assetIssuer, memo, network: "testnet" }
+    // Show it to the person, then build, sign and submit a Stellar payment of `amount`
+    // `assetCode`:`assetIssuer` to `destination` with text memo `memo`.
+    return transactionHash // 64 hex characters, once Horizon accepted the transaction
+  }
+</script>
+```
+
+| Attribute / property | |
+| --- | --- |
+| `api-base` / `apiBase` | Base URL of the eSIM Pay API. The backend sends no CORS headers yet, so serve it from the wallet's origin or a proxy (the demo uses Vite's `/api` proxy). |
+| `pay` (property only) | The pay function above. Without it the module shows plans but cannot pay. |
+| `theme` | `light`, `dark` or `auto` (default, follows the system). |
+| `accent` | A hex colour. It is darkened or lightened as needed so text on it keeps AA contrast in both themes. |
+
+The pay function contract:
+
+- Resolve with the transaction hash only after the transaction was submitted. The module then polls
+  `GET /orders/{id}` until the order is fulfilled, refunded, refund failed or expired.
+- Reject (throw) if the person declines or anything fails; the error `message` is shown as the
+  reason and the person can try again while the order is open. Use a short sentence.
+- Refuse requests whose `network` is not one you sign for.
+
+The module keeps the open order id (and the transaction hash once paid) in `localStorage` under
+`esim-pay-checkout:order:<api-base>`, so a reload resumes the order instead of offering a second
+payment. After `expires_at` it stops offering payment. The font, Instrument Sans (SIL OFL, licence
+in `web/src/fonts/`), is bundled; the module loads nothing from third parties.

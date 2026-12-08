@@ -51,3 +51,9 @@ unmatched:
 
 dev-web:
 	cd web && pnpm install --frozen-lockfile && pnpm dev
+
+# Browser tests in headless Chromium. Not part of `check`: the live test needs network and a running
+# backend (make testnet-setup, then make dev-backend). Screenshots land in web/e2e-screenshots/.
+.PHONY: e2e
+e2e:
+	cd web && pnpm install --frozen-lockfile && pnpm exec playwright install chromium && pnpm e2e
