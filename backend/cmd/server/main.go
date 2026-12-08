@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/amount"
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
 
@@ -61,6 +62,10 @@ func run() error {
 	}
 	if ttl == 0 {
 		return errors.New("ORDER_TTL_MINUTES must be at least 1")
+	}
+	minRefund, err := usdcEnv("MIN_REFUND_USDC", "0.10")
+	if err != nil {
+		return err
 	}
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -124,10 +129,11 @@ func run() error {
 	defer stop()
 
 	w := &watcher.Watcher{
-		Client:   &horizonclient.Client{HorizonURL: testnet.HorizonURL, HTTP: &http.Client{Timeout: 15 * time.Second}},
-		Store:    store,
-		Merchant: merchant.Address(),
-		Poll:     5 * time.Second,
+		Client:    &horizonclient.Client{HorizonURL: testnet.HorizonURL, HTTP: &http.Client{Timeout: 15 * time.Second}},
+		Store:     store,
+		Merchant:  merchant.Address(),
+		MinRefund: minRefund,
+		Poll:      5 * time.Second,
 	}
 	watched := make(chan struct{})
 	go func() {
@@ -157,7 +163,8 @@ func run() error {
 		done <- srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("merchant account %s, markup %d%%, order TTL %d min", merchant.Address(), markup, ttl)
+	log.Printf("merchant account %s, markup %d%%, order TTL %d min, minimum refund %s USDC",
+		merchant.Address(), markup, ttl, orders.FormatAmount(minRefund))
 	if plans := os.Getenv("FAKE_SUPPLIER_FAIL_PLANS"); plans != "" {
 		log.Printf("fake supplier fails orders for plans %s", plans)
 	}
@@ -206,7 +213,7 @@ func openStore() (*orders.Store, error) {
 	return orders.Open(path)
 }
 
-// printUnmatched lists payments that confirmed no order, for debugging and refunds.
+// printUnmatched lists payments that confirmed no order and their refunds.
 func printUnmatched() error {
 	store, err := openStore()
 	if err != nil {
@@ -218,8 +225,8 @@ func printUnmatched() error {
 		return err
 	}
 	for _, u := range list {
-		fmt.Printf("%s\ttx=%s\tfrom=%s\tasset=%s\tamount=%s\tmemo=%q\treason=%s\n",
-			u.OperationID, u.TxHash, u.From, u.Asset, u.Amount, u.Memo, u.Reason)
+		fmt.Printf("%s\ttx=%s\tfrom=%s\tasset=%s\tamount=%s\tmemo=%q\treason=%s\trefund=%s\trefund_tx=%s\trefund_reason=%q\n",
+			u.OperationID, u.TxHash, u.From, u.Asset, u.Amount, u.Memo, u.Reason, u.RefundState, u.RefundTx, u.RefundReason)
 	}
 	fmt.Fprintf(os.Stderr, "%d unmatched payments\n", len(list))
 	return nil
@@ -233,6 +240,19 @@ func intEnv(name string, def int64) (int64, error) {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n < 0 || n > 1_000_000 {
 		return 0, fmt.Errorf("%s must be a whole number from 0 to 1000000, got %q", name, s)
+	}
+	return n, nil
+}
+
+// usdcEnv reads a positive USDC amount with up to 7 decimals and returns it in stroops.
+func usdcEnv(name, def string) (int64, error) {
+	s := os.Getenv(name)
+	if s == "" {
+		s = def
+	}
+	n, err := amount.ParseInt64(s)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive USDC amount like 0.10, got %q", name, s)
 	}
 	return n, nil
 }

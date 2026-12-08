@@ -25,7 +25,7 @@ Linux builds of the Stellar CLI also need the `libdbus-1` and `libudev` runtime 
 | `make testnet-setup` | Prepares the Stellar testnet accounts below. Needs network access. |
 | `make testnet-pay ORDER=<id>` | Pays an order of the running API from `USER` and prints the transaction hash. `ARGS="-asset XLM"`, `ARGS="-amount 5.17"` or `ARGS="-memo wrong"` send a wrong payment instead. |
 | `make testnet-kyc` | Plays a wallet against the running API: SEP-10 sign-in as `USER`, then SEP-12 KYC with a fixed test identity. See [Identity (KYC)](#identity-kyc). |
-| `make unmatched` | Lists incoming payments that confirmed no order, with the reason. |
+| `make unmatched` | Lists incoming payments that confirmed no order, with the reason, the refund state and the refund transaction hash. |
 
 `check-backend`, `check-web` and `check-contracts` run one part of `check`.
 
@@ -106,6 +106,7 @@ $ curl -s localhost:8080/orders/4ba148b5...
 | `DATABASE_PATH` | `data/esimpay.db` | Relative to `backend/`. SQLite through `modernc.org/sqlite` (pure Go, no C compiler). Git ignores `backend/data/`. Delete the file to start over. |
 | `MARKUP_PERCENT` | `15` | Whole percent. |
 | `ORDER_TTL_MINUTES` | `15` | |
+| `MIN_REFUND_USDC` | `0.10` | Unmatched USDC payments below this are kept, not refunded, so dust cannot drain the merchant's fees. Up to 7 decimals, above 0. |
 | `FAKE_SUPPLIER_FAIL_PLANS` | empty | Comma-separated plan ids the fake supplier refuses (a permanent failure), to demonstrate refunds. |
 
 ### Payment watcher
@@ -114,7 +115,8 @@ The server polls Horizon testnet every 5 seconds for payments to the merchant ac
 payment confirms an order only if the transaction succeeded, it credits the merchant in Circle's
 testnet USDC, its text memo is a pending order's memo, the credited amount is at least the
 order amount, the ledger closed before `expires_at`, and its transaction hash has paid no other
-order. Anything else is logged and stored in the `unmatched_payments` table (`make unmatched`).
+order. Anything else is logged and stored in the `unmatched_payments` table (`make unmatched`)
+and, where the rules below allow, refunded.
 The paging cursor is stored with each processed payment, so a restart resumes where it stopped;
 on a fresh database the watcher starts after the merchant's latest payment.
 
@@ -136,6 +138,32 @@ ledger after its time bound is a new one built. A refund transaction that fails 
 unapplied, end in `refund_failed` with the reason in `refund_error` and the log. The worker does
 not retry it; refund by hand.
 
+### Refunds of unmatched payments
+
+A payment that confirms no order (late, short, wrong or missing memo, or a second payment for an
+order that is already paid) goes back the same way, through the same code: the full credited
+amount to the sender, with text memo `refund:` plus the first 21 characters of the payment's
+transaction hash. The order it named is not touched. Order refunds and these take turns in the
+one worker loop, and no new refund transaction is built while another may still be applied, so
+two never share the merchant's sequence number.
+
+The refund state is stored on the `unmatched_payments` row and printed by `make unmatched`
+(`refund=`, `refund_tx=`, `refund_reason=`); there is no API for it. States: `refunding`,
+`refunded`, `refund_failed` (with the reason) and `not_refunded`, for payments that are never
+sent back:
+
+| `refund_reason` | Payment |
+| --- | --- |
+| `transaction failed` | Its transaction failed. |
+| `asset is not testnet USDC` | Native XLM, or any asset other than Circle's testnet USDC, including another issuer's `USDC`. |
+| `sent by the merchant account` | From the merchant itself. Payments from the merchant to others are not recorded at all, so the refunds we send are never seen as incoming. |
+| `memo marks it as a refund; refunding it could loop` | Text memo starting with `refund:`, such as one of our refunds sent back, or another shop's refund. |
+| `amount below MIN_REFUND_USDC` | Credited less than `MIN_REFUND_USDC`. |
+| `recorded before automatic refunds` | Stored by a server version without this feature. Opening such a database marks existing rows this way; they are never refunded automatically. Refund them by hand if needed. |
+
+A refund that cannot reach the sender (for example no USDC trustline) fails on the ledger and
+ends in `refund_failed`; nothing comes back, so it cannot loop.
+
 ### Paying an order locally
 
 ```sh
@@ -154,6 +182,21 @@ curl -s -X POST localhost:8080/orders -d '{"plan_id":"kr-3gb-10d"}'
 make testnet-pay ORDER=<id>        # or ARGS="-amount 10.19" to overpay; all of it comes back
 curl -s localhost:8080/orders/<id> # "refunded" with refund_tx_hash within about 20 seconds
 ```
+
+To see unmatched payments refunded, send wrong payments for an order and list them:
+
+```sh
+make dev-backend
+curl -s -X POST localhost:8080/orders -d '{"plan_id":"jp-1gb-7d"}'
+make testnet-pay ORDER=<id> ARGS="-amount 5.17"       # short: refunded, order stays pending
+make testnet-pay ORDER=<id> ARGS="-memo wrong"        # wrong memo: refunded
+make testnet-pay ORDER=<id> ARGS="-amount 0.05"       # dust: not_refunded
+make testnet-pay ORDER=<id> ARGS="-asset XLM -amount 1" # XLM: not_refunded
+make unmatched                                         # refund=refunded refund_tx=<hash> within about 15 seconds
+```
+
+`ORDER_TTL_MINUTES=1 make dev-backend` and paying after a minute shows a late payment refunded;
+paying a `fulfilled` order a second time shows a double payment refunded.
 
 ### Identity (KYC)
 
