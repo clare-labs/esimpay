@@ -15,20 +15,19 @@ import (
 	"github.com/stellar/go-stellar-sdk/amount"
 	"github.com/stellar/go-stellar-sdk/clients/horizonclient"
 	"github.com/stellar/go-stellar-sdk/keypair"
-	"github.com/stellar/go-stellar-sdk/network"
 	"github.com/stellar/go-stellar-sdk/protocols/horizon"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
+
+	"github.com/clare-labs/esimpay/backend/internal/testnet"
 )
 
-// Testnet only, so none of these are configurable.
 const (
-	horizonURL = "https://horizon-testnet.stellar.org/"
-	passphrase = network.TestNetworkPassphrase
-	// Circle's testnet issuer: https://developers.circle.com/stablecoins/usdc-contract-addresses
-	usdcIssuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
-	usdcCode   = "USDC"
+	horizonURL = testnet.HorizonURL
+	passphrase = testnet.Passphrase
+	usdcIssuer = testnet.USDCIssuer
+	usdcCode   = testnet.USDCCode
 
-	envFile    = ".env.testnet"
+	envFile    = testnet.EnvFile
 	userTarget = 100 * amount.One // stroops
 )
 
@@ -73,13 +72,7 @@ func loadKeys(path string) ([]*keypair.Full, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	values := map[string]string{}
-	for _, line := range strings.Split(string(data), "\n") {
-		key, value, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "export "), "=")
-		if value = strings.Trim(strings.TrimSpace(value), `"'`); value != "" {
-			values[strings.TrimSpace(key)] = value
-		}
-	}
+	values := testnet.ParseEnv(data)
 
 	var keys []*keypair.Full
 	var added strings.Builder
