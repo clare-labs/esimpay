@@ -1,6 +1,6 @@
 # Development
 
-eSIM Pay is testnet only for now. The product brief is in [`readme.md`](../readme.md).
+eSIM Pay is testnet only for now. See [`readme.md`](../readme.md) for the overview and the [demo guide](demo-guide.md) to run it.
 
 ## Prerequisites
 
