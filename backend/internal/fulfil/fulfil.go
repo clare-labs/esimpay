@@ -1,5 +1,5 @@
-// Package fulfil places the supplier order for every paid order and, when the supplier cannot
-// deliver, sends the payer's USDC back from the merchant account.
+// Package fulfil places the supplier order for every paid order and sends USDC back from the
+// merchant account when the supplier cannot deliver or a payment confirmed no order.
 package fulfil
 
 import (
@@ -44,7 +44,13 @@ type Worker struct {
 }
 
 // RefundMemo links a refund payment to its order.
-func RefundMemo(o orders.Order) string { return "refund:" + o.Memo }
+func RefundMemo(o orders.Order) string { return orders.RefundPrefix + o.Memo }
+
+// UnmatchedRefundMemo links a refund to the payment it returns, by the start of its
+// transaction hash (a text memo holds 28 bytes).
+func UnmatchedRefundMemo(u orders.Unmatched) string {
+	return orders.RefundPrefix + u.TxHash[:min(len(u.TxHash), 28-len(orders.RefundPrefix))]
+}
 
 func (w *Worker) Run(ctx context.Context) {
 	for {
@@ -57,46 +63,93 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-// Step works once on every paid order that is not fulfilled or finally refunded.
+// Step works once on every paid order that is not fulfilled or finally refunded, then on
+// every refund of an order or an unmatched payment that is not done. All refunds are signed
+// by the merchant account, so they take turns in this one loop: a new refund transaction is
+// built only after every stored one is settled, and two can never share a sequence number.
 func (w *Worker) Step(ctx context.Context) error {
 	list, err := w.Store.Unfinished(ctx)
 	if err != nil {
 		return err
 	}
+	var refunds []*refund
 	for _, o := range list {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := w.process(ctx, o); err != nil && ctx.Err() == nil {
-			log.Printf("fulfil: order %s: %v", o.ID, err)
+		if o.State == "" {
+			if err := w.fulfil(ctx, &o); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("fulfil: order %s: %v", o.ID, err)
+				}
+				continue
+			}
 		}
+		if o.State == orders.StateRefunding {
+			refunds = append(refunds, w.orderRefund(o))
+		}
+	}
+	unmatched, err := w.Store.Refunding(ctx)
+	if err != nil {
+		return err
+	}
+	for _, u := range unmatched {
+		r, err := w.unmatchedRefund(u)
+		if err != nil {
+			log.Printf("fulfil: payment %s: %v", u.OperationID, err)
+			continue
+		}
+		refunds = append(refunds, r)
+	}
+
+	// First settle the transactions already stored, then build new ones while none is in doubt.
+	inDoubt := false
+	advance := func(r *refund, build bool) result {
+		res, err := w.refund(ctx, r, build)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("fulfil: %s: %v", r.what, err)
+		}
+		inDoubt = inDoubt || res == pending || err != nil
+		return res
+	}
+	var unbuilt []*refund
+	for _, r := range refunds {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if advance(r, false) == waiting {
+			unbuilt = append(unbuilt, r)
+		}
+	}
+	for _, r := range unbuilt {
+		if inDoubt || ctx.Err() != nil {
+			break
+		}
+		advance(r, true)
 	}
 	return nil
 }
 
-func (w *Worker) process(ctx context.Context, o orders.Order) error {
-	if o.State == "" {
-		// The order id is the supplier's idempotency reference: after a crash the same call
-		// returns the order already placed.
-		res, err := w.place(ctx, o)
-		if ctx.Err() != nil {
-			return ctx.Err() // not the supplier's fault; try again after restart
-		}
-		if err == nil {
-			o.State, o.SupplierOrderID, o.ICCID, o.LPA = orders.StatusFulfilled, res.ID, res.ICCID, res.LPA
-			if err := w.Store.Update(ctx, o, ""); err != nil {
-				return err
-			}
-			log.Printf("fulfil: order %s fulfilled, supplier order %s", o.ID, o.SupplierOrderID)
-			return nil
-		}
-		log.Printf("fulfil: order %s: supplier failed, refunding: %v", o.ID, err)
-		o.State, o.Reason = orders.StateRefunding, "supplier: "+err.Error()
-		if err := w.Store.Update(ctx, o, ""); err != nil {
+// fulfil places the supplier order for o and leaves it fulfilled, or refunding if the
+// supplier cannot deliver.
+func (w *Worker) fulfil(ctx context.Context, o *orders.Order) error {
+	// The order id is the supplier's idempotency reference: after a crash the same call
+	// returns the order already placed.
+	res, err := w.place(ctx, *o)
+	if ctx.Err() != nil {
+		return ctx.Err() // not the supplier's fault; try again after restart
+	}
+	if err == nil {
+		o.State, o.SupplierOrderID, o.ICCID, o.LPA = orders.StatusFulfilled, res.ID, res.ICCID, res.LPA
+		if err := w.Store.Update(ctx, *o, ""); err != nil {
 			return err
 		}
+		log.Printf("fulfil: order %s fulfilled, supplier order %s", o.ID, o.SupplierOrderID)
+		return nil
 	}
-	return w.refund(ctx, o)
+	log.Printf("fulfil: order %s: supplier failed, refunding: %v", o.ID, err)
+	o.State, o.Reason = orders.StateRefunding, "supplier: "+err.Error()
+	return w.Store.Update(ctx, *o, "")
 }
 
 func (w *Worker) place(ctx context.Context, o orders.Order) (supplier.Order, error) {
@@ -114,39 +167,93 @@ func (w *Worker) place(ctx context.Context, o orders.Order) (supplier.Order, err
 	}
 }
 
-// refund moves a refunding order to refunded or refund_failed. Each refund transaction is
-// stored before it is submitted and replaced only once Horizon proves it can never be
-// applied, so at most one refund per order can succeed.
-func (w *Worker) refund(ctx context.Context, o orders.Order) error {
+// refund is one USDC payment from the merchant account back to a payer, for an order or an
+// unmatched payment.
+type refund struct {
+	what     string // "order <id>" or "payment <operation id>", for the log
+	to       string
+	amount   int64 // stroops
+	memo     string
+	tx       string // hash of the current transaction, stored before it is submitted
+	envelope string // its signed XDR
+	expires  int64  // its max time, unix seconds
+	attempts int    // transactions built so far
+	reason   string // why the refund is needed or the last submit error; kept in a failure
+	// save stores the fields above with state StateRefunding, StatusRefunded or
+	// StatusRefundFailed, provided the refund is still StateRefunding.
+	save func(ctx context.Context, r *refund, state string) error
+}
+
+func (w *Worker) orderRefund(o orders.Order) *refund {
+	paid := o.Paid
+	if paid == 0 {
+		paid = o.Amount // paid before the credited amount was stored; it was at least the price
+	}
+	return &refund{what: "order " + o.ID, to: o.PaidFrom, amount: paid, memo: RefundMemo(o),
+		tx: o.RefundTx, envelope: o.RefundEnvelope, expires: o.RefundExpires, attempts: o.RefundAttempts, reason: o.Reason,
+		save: func(ctx context.Context, r *refund, state string) error {
+			o.State, o.RefundTx, o.RefundEnvelope, o.RefundExpires, o.RefundAttempts, o.Reason =
+				state, r.tx, r.envelope, r.expires, r.attempts, r.reason
+			return w.Store.Update(ctx, o, orders.StateRefunding)
+		}}
+}
+
+func (w *Worker) unmatchedRefund(u orders.Unmatched) (*refund, error) {
+	credited, err := amount.ParseInt64(u.Amount)
+	if err != nil {
+		return nil, fmt.Errorf("amount %q: %w", u.Amount, err)
+	}
+	return &refund{what: "payment " + u.OperationID, to: u.From, amount: credited, memo: UnmatchedRefundMemo(u),
+		tx: u.RefundTx, envelope: u.RefundEnvelope, expires: u.RefundExpires, attempts: u.RefundAttempts, reason: u.RefundReason,
+		save: func(ctx context.Context, r *refund, state string) error {
+			u.RefundState, u.RefundTx, u.RefundEnvelope, u.RefundExpires, u.RefundAttempts, u.RefundReason =
+				state, r.tx, r.envelope, r.expires, r.attempts, r.reason
+			return w.Store.UpdateRefund(ctx, u, orders.StateRefunding)
+		}}, nil
+}
+
+type result int
+
+const (
+	settled result = iota // refunded, failed, or the step failed before anything was sent
+	pending               // a stored transaction may still be applied
+	waiting               // a new transaction must be built; only done if build is set
+)
+
+// refund moves r towards refunded or refund_failed. Each refund transaction is stored before
+// it is submitted and replaced only once Horizon proves it can never be applied, so at most
+// one refund per order or payment can succeed.
+func (w *Worker) refund(ctx context.Context, r *refund, build bool) (result, error) {
+	if r.envelope == "" && !build {
+		return waiting, nil
+	}
 	// Root before the lookup: every ledger up to the one it reports is then visible to the lookup.
 	root, err := w.Horizon.Root()
 	if err != nil {
-		return err
+		return settled, err
 	}
-	if o.RefundEnvelope != "" {
-		tx, err := w.Horizon.TransactionDetail(o.RefundTx)
+	if r.envelope != "" {
+		tx, err := w.Horizon.TransactionDetail(r.tx)
 		switch {
 		case err == nil && tx.Successful:
-			return w.refunded(ctx, o)
+			return settled, w.refunded(ctx, r)
 		case err == nil:
-			return w.fail(ctx, o, fmt.Sprintf("refund transaction %s failed on the ledger; %s", o.RefundTx, o.Reason))
+			return settled, w.fail(ctx, r, fmt.Sprintf("refund transaction %s failed on the ledger", r.tx))
 		case !horizonclient.IsNotFoundError(err):
-			return err
-		case root.HorizonLatestClosedAt.Unix() <= o.RefundExpires:
-			return w.submit(ctx, o) // may still be applied; the same transaction can only apply once
-		case o.RefundAttempts >= refundAttempts:
-			return w.fail(ctx, o, fmt.Sprintf("%d refund transactions expired unapplied; %s", o.RefundAttempts, o.Reason))
+			return pending, err
+		case root.HorizonLatestClosedAt.Unix() <= r.expires:
+			return w.submit(ctx, r) // may still be applied; the same transaction can only apply once
+		case r.attempts >= refundAttempts:
+			return settled, w.fail(ctx, r, fmt.Sprintf("%d refund transactions expired unapplied", r.attempts))
+		case !build:
+			return waiting, nil
 		}
-		log.Printf("fulfil: order %s: refund transaction %s expired unapplied; building another", o.ID, o.RefundTx)
+		log.Printf("fulfil: %s: refund transaction %s expired unapplied; building another", r.what, r.tx)
 	}
 
 	account, err := w.Horizon.AccountDetail(horizonclient.AccountRequest{AccountID: w.Merchant.Address()})
 	if err != nil {
-		return err
-	}
-	paid := o.Paid
-	if paid == 0 {
-		paid = o.Amount // paid before the credited amount was stored; it was at least the price
+		return settled, err
 	}
 	// The later of both clocks, so neither a slow local clock nor a lagging Horizon cuts the window short.
 	expires := max(time.Now().Unix(), root.HorizonLatestClosedAt.Unix()) + refundTimeout
@@ -154,61 +261,65 @@ func (w *Worker) refund(ctx context.Context, o orders.Order) error {
 		SourceAccount:        &account,
 		IncrementSequenceNum: true,
 		Operations: []txnbuild.Operation{&txnbuild.Payment{
-			Destination: o.PaidFrom,
-			Amount:      amount.StringFromInt64(paid),
+			Destination: r.to,
+			Amount:      amount.StringFromInt64(r.amount),
 			Asset:       txnbuild.CreditAsset{Code: testnet.USDCCode, Issuer: testnet.USDCIssuer},
 		}},
 		BaseFee:       10 * txnbuild.MinBaseFee,
-		Memo:          txnbuild.MemoText(RefundMemo(o)),
+		Memo:          txnbuild.MemoText(r.memo),
 		Preconditions: txnbuild.Preconditions{TimeBounds: txnbuild.NewTimebounds(0, expires)},
 	})
 	if err == nil {
 		tx, err = tx.Sign(testnet.Passphrase, w.Merchant)
 	}
+	next := *r
 	if err == nil {
-		o.RefundTx, err = tx.HashHex(testnet.Passphrase)
+		next.tx, err = tx.HashHex(testnet.Passphrase)
 	}
 	if err == nil {
-		o.RefundEnvelope, err = tx.Base64()
+		next.envelope, err = tx.Base64()
 	}
 	if err != nil {
-		return fmt.Errorf("build refund: %w", err)
+		return settled, fmt.Errorf("build refund: %w", err)
 	}
-	o.RefundExpires = tx.Timebounds().MaxTime
-	o.RefundAttempts++
-	if err := w.Store.Update(ctx, o, orders.StateRefunding); err != nil {
-		return err
+	next.expires = tx.Timebounds().MaxTime
+	next.attempts++
+	if err := r.save(ctx, &next, orders.StateRefunding); err != nil {
+		return settled, err
 	}
-	log.Printf("fulfil: order %s: refunding %s USDC to %s in tx %s", o.ID, amount.StringFromInt64(paid), o.PaidFrom, o.RefundTx)
-	return w.submit(ctx, o)
+	*r = next
+	log.Printf("fulfil: %s: refunding %s USDC to %s in tx %s", r.what, amount.StringFromInt64(r.amount), r.to, r.tx)
+	return w.submit(ctx, r)
 }
 
-func (w *Worker) submit(ctx context.Context, o orders.Order) error {
-	_, err := w.Horizon.SubmitTransactionXDR(o.RefundEnvelope)
+func (w *Worker) submit(ctx context.Context, r *refund) (result, error) {
+	_, err := w.Horizon.SubmitTransactionXDR(r.envelope)
 	if err == nil {
-		return w.refunded(ctx, o)
+		return settled, w.refunded(ctx, r)
 	}
 	// The outcome is read back from Horizon on the next step.
-	o.Reason = "refund submit: " + err.Error()
-	log.Printf("fulfil: order %s: %s", o.ID, o.Reason)
-	return w.Store.Update(ctx, o, orders.StateRefunding)
+	r.reason = "refund submit: " + err.Error()
+	log.Printf("fulfil: %s: %s", r.what, r.reason)
+	return pending, r.save(ctx, r, orders.StateRefunding)
 }
 
-func (w *Worker) refunded(ctx context.Context, o orders.Order) error {
-	o.State = orders.StatusRefunded
-	if err := w.Store.Update(ctx, o, orders.StateRefunding); err != nil {
+func (w *Worker) refunded(ctx context.Context, r *refund) error {
+	if err := r.save(ctx, r, orders.StatusRefunded); err != nil {
 		return err
 	}
-	log.Printf("fulfil: order %s refunded in tx %s", o.ID, o.RefundTx)
+	log.Printf("fulfil: %s refunded in tx %s", r.what, r.tx)
 	return nil
 }
 
-func (w *Worker) fail(ctx context.Context, o orders.Order, reason string) error {
-	o.State, o.Reason = orders.StatusRefundFailed, reason
-	if err := w.Store.Update(ctx, o, orders.StateRefunding); err != nil {
+func (w *Worker) fail(ctx context.Context, r *refund, why string) error {
+	if r.reason != "" {
+		why += "; " + r.reason
+	}
+	r.reason = why
+	if err := r.save(ctx, r, orders.StatusRefundFailed); err != nil {
 		return err
 	}
-	log.Printf("fulfil: order %s refund_failed, needs a manual refund: %s", o.ID, reason)
+	log.Printf("fulfil: %s refund_failed, needs a manual refund: %s", r.what, why)
 	return nil
 }
 

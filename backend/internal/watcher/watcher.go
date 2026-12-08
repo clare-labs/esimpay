@@ -16,10 +16,11 @@ import (
 const pageSize = 200
 
 type Watcher struct {
-	Client   *horizonclient.Client
-	Store    *orders.Store
-	Merchant string // public key
-	Poll     time.Duration
+	Client    *horizonclient.Client
+	Store     *orders.Store
+	Merchant  string // public key
+	MinRefund int64  // unmatched payments below this many USDC stroops are not refunded
+	Poll      time.Duration
 }
 
 // Run polls until ctx is done. Every operation is applied together with its paging token, so a
@@ -51,7 +52,7 @@ func (w *Watcher) Run(ctx context.Context) {
 			if err != nil {
 				log.Printf("watcher: operation %s: %v; skipped", op.GetID(), err)
 			}
-			orderID, reason, err := w.Store.Apply(ctx, w.Merchant, p, op.PagingToken())
+			orderID, reason, err := w.Store.Apply(ctx, w.Merchant, w.MinRefund, p, op.PagingToken())
 			if err != nil {
 				log.Printf("watcher: apply operation %s: %v", op.GetID(), err)
 				failed = true

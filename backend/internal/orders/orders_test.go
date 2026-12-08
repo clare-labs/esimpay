@@ -97,7 +97,7 @@ func TestOrderLifecycle(t *testing.T) {
 	// Paying A, 1 USDC over the price, confirms A only and stores the credited amount and the cursor with it.
 	over := usdcPayment(a, "hashA")
 	over.Amount += 10_000_000
-	id, reason, err := s.Apply(ctx, merchant, over, "100")
+	id, reason, err := s.Apply(ctx, merchant, 0, over, "100")
 	if err != nil || id != a.ID || reason != "" {
 		t.Fatalf("Apply = %q, %q, %v", id, reason, err)
 	}
@@ -112,7 +112,7 @@ func TestOrderLifecycle(t *testing.T) {
 	}
 
 	// Replaying the same operation changes nothing.
-	id, reason, err = s.Apply(ctx, merchant, usdcPayment(a, "hashA"), "100")
+	id, reason, err = s.Apply(ctx, merchant, 0, usdcPayment(a, "hashA"), "100")
 	if err != nil || id != "" || reason != "" {
 		t.Fatalf("replay = %q, %q, %v", id, reason, err)
 	}
@@ -120,22 +120,22 @@ func TestOrderLifecycle(t *testing.T) {
 	// The same hash cannot pay B, even through another operation.
 	p := usdcPayment(b, "hashA")
 	p.OperationID = "hashA-op2"
-	if _, reason, _ := s.Apply(ctx, merchant, p, "101"); reason != ReasonHashUsed {
+	if _, reason, _ := s.Apply(ctx, merchant, 0, p, "101"); reason != ReasonHashUsed {
 		t.Errorf("reused hash reason = %q", reason)
 	}
 
 	// Short, then outgoing, then a non-payment operation.
 	p = usdcPayment(b, "hashB")
 	p.Amount--
-	if _, reason, _ := s.Apply(ctx, merchant, p, "102"); reason != ReasonShort {
+	if _, reason, _ := s.Apply(ctx, merchant, 0, p, "102"); reason != ReasonShort {
 		t.Errorf("short reason = %q", reason)
 	}
 	p = usdcPayment(b, "hashC")
 	p.From, p.To = merchant, "GSOMEONE"
-	if _, reason, _ := s.Apply(ctx, merchant, p, "103"); reason != "" {
+	if _, reason, _ := s.Apply(ctx, merchant, 0, p, "103"); reason != "" {
 		t.Errorf("outgoing reason = %q", reason)
 	}
-	if _, _, err := s.Apply(ctx, merchant, nil, "104"); err != nil {
+	if _, _, err := s.Apply(ctx, merchant, 0, nil, "104"); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ := s.Cursor(ctx, merchant); c != "104" {

@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"strings"
 	"time"
 
 	"github.com/clare-labs/esimpay/backend/internal/testnet"
@@ -62,6 +63,38 @@ func Match(p Payment, merchant string, order *Order, hashUsed bool) string {
 		return ReasonShort
 	case !p.ClosedAt.Before(order.ExpiresAt):
 		return ReasonExpired
+	}
+	return ""
+}
+
+// RefundPrefix starts the text memo of every refund the merchant sends.
+const RefundPrefix = "refund:"
+
+// Reasons an unmatched payment is not sent back, besides ReasonFailed, ReasonNotToMerchant
+// and ReasonWrongAsset.
+const (
+	NoRefundOld      = "recorded before automatic refunds"
+	NoRefundMerchant = "sent by the merchant account"
+	NoRefundLoop     = "memo marks it as a refund; refunding it could loop"
+	NoRefundDust     = "amount below MIN_REFUND_USDC"
+)
+
+// NoRefund reports why the unmatched payment p must not be sent back, or "" if it is refunded.
+// minRefund is MIN_REFUND_USDC in stroops; smaller refunds would only burn the merchant's fees.
+func NoRefund(p Payment, merchant string, minRefund int64) string {
+	switch {
+	case !p.Successful:
+		return ReasonFailed
+	case p.To != merchant:
+		return ReasonNotToMerchant
+	case p.From == merchant:
+		return NoRefundMerchant
+	case p.AssetCode != testnet.USDCCode || p.AssetIssuer != testnet.USDCIssuer:
+		return ReasonWrongAsset
+	case p.MemoType == "text" && strings.HasPrefix(p.Memo, RefundPrefix):
+		return NoRefundLoop
+	case p.Amount < minRefund:
+		return NoRefundDust
 	}
 	return ""
 }

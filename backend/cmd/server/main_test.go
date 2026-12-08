@@ -135,7 +135,7 @@ func TestOrderLifecycle(t *testing.T) {
 	p := &orders.Payment{OperationID: "op", TxHash: "tx", Successful: true, From: "GUSER", To: merchant,
 		AssetCode: testnet.USDCCode, AssetIssuer: testnet.USDCIssuer, Amount: stored.Amount,
 		MemoType: "text", Memo: o.Memo, ClosedAt: *now}
-	if _, reason, err := a.store.Apply(context.Background(), merchant, p, "1"); err != nil || reason != "" {
+	if _, reason, err := a.store.Apply(context.Background(), merchant, 0, p, "1"); err != nil || reason != "" {
 		t.Fatalf("Apply = %q, %v", reason, err)
 	}
 	var got orderJSON
@@ -188,7 +188,7 @@ func TestOrderStatuses(t *testing.T) {
 		o, _ := a.store.Get(ctx, created.ID)
 		p := &orders.Payment{OperationID: fmt.Sprint("op", n), TxHash: fmt.Sprint("tx", n), Successful: true, From: "GUSER", To: merchant,
 			AssetCode: testnet.USDCCode, AssetIssuer: testnet.USDCIssuer, Amount: o.Amount, MemoType: "text", Memo: o.Memo, ClosedAt: *now}
-		if _, reason, err := a.store.Apply(ctx, merchant, p, fmt.Sprint(n)); err != nil || reason != "" {
+		if _, reason, err := a.store.Apply(ctx, merchant, 0, p, fmt.Sprint(n)); err != nil || reason != "" {
 			t.Fatalf("Apply = %q, %v", reason, err)
 		}
 		o, _ = a.store.Get(ctx, o.ID)

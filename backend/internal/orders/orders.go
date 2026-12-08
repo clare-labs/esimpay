@@ -70,6 +70,8 @@ const (
 	// StateRefunding is a paid order the supplier could not fill whose refund is not confirmed
 	// yet. Its status is still paid.
 	StateRefunding = "refunding"
+	// StateNotRefunded is an unmatched payment that is kept, for the reason in RefundReason.
+	StateNotRefunded = "not_refunded"
 )
 
 func (o Order) Status(now time.Time) string {
@@ -115,19 +117,26 @@ CREATE TABLE IF NOT EXISTS cursors (
 	cursor  TEXT NOT NULL
 );`
 
-// Columns added to orders after its first release. Adding them one by one keeps existing databases.
+// Columns added after a table's first release. Adding them one by one keeps existing databases.
 var addedColumns = []string{
-	"paid_amount INTEGER NOT NULL DEFAULT 0",
-	"state TEXT NOT NULL DEFAULT ''",
-	"supplier_order_id TEXT NOT NULL DEFAULT ''",
-	"iccid TEXT NOT NULL DEFAULT ''",
-	"lpa TEXT NOT NULL DEFAULT ''",
-	"refund_tx TEXT NOT NULL DEFAULT ''",
-	"refund_envelope TEXT NOT NULL DEFAULT ''",
-	"refund_expires INTEGER NOT NULL DEFAULT 0",
-	"refund_attempts INTEGER NOT NULL DEFAULT 0",
-	"fail_reason TEXT NOT NULL DEFAULT ''",
-	"kyc_account TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN paid_amount INTEGER NOT NULL DEFAULT 0",
+	"orders ADD COLUMN state TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN supplier_order_id TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN iccid TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN lpa TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN refund_tx TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN refund_envelope TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN refund_expires INTEGER NOT NULL DEFAULT 0",
+	"orders ADD COLUMN refund_attempts INTEGER NOT NULL DEFAULT 0",
+	"orders ADD COLUMN fail_reason TEXT NOT NULL DEFAULT ''",
+	"orders ADD COLUMN kyc_account TEXT NOT NULL DEFAULT ''",
+	// Rows recorded before automatic refunds get these defaults and are never refunded.
+	"unmatched_payments ADD COLUMN refund_state TEXT NOT NULL DEFAULT '" + StateNotRefunded + "'",
+	"unmatched_payments ADD COLUMN refund_reason TEXT NOT NULL DEFAULT '" + NoRefundOld + "'",
+	"unmatched_payments ADD COLUMN refund_tx TEXT NOT NULL DEFAULT ''",
+	"unmatched_payments ADD COLUMN refund_envelope TEXT NOT NULL DEFAULT ''",
+	"unmatched_payments ADD COLUMN refund_expires INTEGER NOT NULL DEFAULT 0",
+	"unmatched_payments ADD COLUMN refund_attempts INTEGER NOT NULL DEFAULT 0",
 }
 
 const columns = `id, plan_id, amount, memo, created_at, expires_at, paid_tx, paid_from, paid_amount, state,
@@ -145,7 +154,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 	for _, c := range addedColumns {
-		if _, err := db.Exec(`ALTER TABLE orders ADD COLUMN ` + c); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		if _, err := db.Exec(`ALTER TABLE ` + c); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
 			db.Close()
 			return nil, fmt.Errorf("add column %s: %w", c, err)
 		}
@@ -265,11 +274,30 @@ func saveCursor(ctx context.Context, db interface {
 // Unmatched is a row of the unmatched_payments table.
 type Unmatched struct {
 	OperationID, TxHash, From, Asset, Amount, Memo, Reason string
+
+	// Its refund, with the same meaning as an order's.
+	RefundState    string // StateRefunding, StatusRefunded, StatusRefundFailed or StateNotRefunded
+	RefundTx       string
+	RefundEnvelope string
+	RefundExpires  int64
+	RefundAttempts int
+	RefundReason   string // why it is not refunded, or why the refund failed
 }
 
+// Unmatched returns all unmatched payments, oldest first.
 func (s *Store) Unmatched(ctx context.Context) ([]Unmatched, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT operation_id, tx_hash, from_account, asset, amount, memo, reason FROM unmatched_payments ORDER BY seen_at, operation_id`)
+	return s.unmatched(ctx, `1`)
+}
+
+// Refunding returns the unmatched payments whose refund is not done, oldest first.
+func (s *Store) Refunding(ctx context.Context) ([]Unmatched, error) {
+	return s.unmatched(ctx, `refund_state = ?`, StateRefunding)
+}
+
+func (s *Store) unmatched(ctx context.Context, where string, args ...any) ([]Unmatched, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT operation_id, tx_hash, from_account, asset, amount, memo, reason,
+		refund_state, refund_tx, refund_envelope, refund_expires, refund_attempts, refund_reason
+		FROM unmatched_payments WHERE `+where+` ORDER BY seen_at, operation_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +305,8 @@ func (s *Store) Unmatched(ctx context.Context) ([]Unmatched, error) {
 	var list []Unmatched
 	for rows.Next() {
 		var u Unmatched
-		if err := rows.Scan(&u.OperationID, &u.TxHash, &u.From, &u.Asset, &u.Amount, &u.Memo, &u.Reason); err != nil {
+		if err := rows.Scan(&u.OperationID, &u.TxHash, &u.From, &u.Asset, &u.Amount, &u.Memo, &u.Reason,
+			&u.RefundState, &u.RefundTx, &u.RefundEnvelope, &u.RefundExpires, &u.RefundAttempts, &u.RefundReason); err != nil {
 			return nil, err
 		}
 		list = append(list, u)
@@ -285,11 +314,26 @@ func (s *Store) Unmatched(ctx context.Context) ([]Unmatched, error) {
 	return list, rows.Err()
 }
 
+// UpdateRefund stores the refund fields of u, provided its refund is still in state from.
+func (s *Store) UpdateRefund(ctx context.Context, u Unmatched, from string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE unmatched_payments SET refund_state = ?, refund_tx = ?, refund_envelope = ?,
+		refund_expires = ?, refund_attempts = ?, refund_reason = ? WHERE operation_id = ? AND refund_state = ?`,
+		u.RefundState, u.RefundTx, u.RefundEnvelope, u.RefundExpires, u.RefundAttempts, u.RefundReason, u.OperationID, from)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("unmatched payment %s is not in refund state %q", u.OperationID, from)
+	}
+	return nil
+}
+
 // Apply records one payment operation seen on merchant's account and moves the cursor past
 // it, atomically. p is nil for operations that are not payments. It returns the confirmed
 // order id, or the reason the payment did not match; both are empty for skipped operations.
-// Applying the same operation twice changes nothing.
-func (s *Store) Apply(ctx context.Context, merchant string, p *Payment, cursor string) (orderID, reason string, err error) {
+// An unmatched payment is stored as to be refunded unless NoRefund(p, merchant, minRefund)
+// gives a reason. Applying the same operation twice changes nothing.
+func (s *Store) Apply(ctx context.Context, merchant string, minRefund int64, p *Payment, cursor string) (orderID, reason string, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", "", err
@@ -333,10 +377,15 @@ func (s *Store) Apply(ctx context.Context, merchant string, p *Payment, cursor s
 		case ReasonNotToMerchant:
 			reason = "" // outgoing; not ours to refund
 		default:
+			state, why := StateRefunding, NoRefund(*p, merchant, minRefund)
+			if why != "" {
+				state = StateNotRefunded
+			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT OR IGNORE INTO unmatched_payments (operation_id, tx_hash, from_account, asset, amount, memo, reason, seen_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				p.OperationID, p.TxHash, p.From, p.Asset(), FormatAmount(p.Amount), p.Memo, reason, time.Now().Unix()); err != nil {
+				`INSERT OR IGNORE INTO unmatched_payments (operation_id, tx_hash, from_account, asset, amount, memo, reason, seen_at,
+				 refund_state, refund_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				p.OperationID, p.TxHash, p.From, p.Asset(), FormatAmount(p.Amount), p.Memo, reason, time.Now().Unix(),
+				state, why); err != nil {
 				return "", "", err
 			}
 		}
