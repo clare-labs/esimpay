@@ -43,3 +43,17 @@ the lint packages TypeScript 6. Remove that file once `typescript-eslint` accept
 ## Contract test snapshots
 
 `cargo test` writes `test_snapshots/` next to each contract. They are ignored by git for now.
+
+## Balance contract
+
+`contracts/balance` holds pay-as-you-go deposits. Amounts are in the token's smallest unit (USDC: 7 decimals).
+
+| Function | Auth | What it does |
+| --- | --- | --- |
+| `__constructor(operator, token)` | | Stores the operator and the USDC Stellar Asset Contract. Neither can change; there is no upgrade. |
+| `open(user, plan_id, deposit, price_per_mb, expires_at)` | `user` | Moves `deposit` from the user into the contract. The user's signature fixes the price. |
+| `charge(plan_id, report_id, mb, amount)` | operator | Adds `amount` to the plan's charged total. `report_id` must be above the last one (ids start at 1), `amount <= mb * price_per_mb`, total `<= deposit`, before `expires_at`. Moves no tokens. |
+| `close(plan_id, caller)` | `caller` | Operator any time, the plan's user from `expires_at` on. Pays the charged total to the operator and the rest to the user, once. |
+| `plan(plan_id)` | | Returns the stored `Plan`. |
+
+Each rejection is a distinct `Error` variant. `open`, `charge` and `close` publish `Opened`, `Charged` and `Closed` events.
