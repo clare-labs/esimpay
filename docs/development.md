@@ -94,6 +94,8 @@ $ curl -s localhost:8080/orders/4ba148b5...
 {"id":"4ba148b5...", ..., "status":"fulfilled", ..., "payment_tx_hash":"2b4d32f6...","payer":"GDFOACQ2...","esim":{"supplier_order_id":"FS-C4B9BAD80661","iccid":"89010000555837428390","lpa":"LPA:1$smdp.fake-supplier.test$6D99F3CE..."}}
 ```
 
+Pay-as-you-go orders have more fields and statuses, see [Pay as you go](#pay-as-you-go).
+
 ### Environment
 
 | Variable | Default | |
@@ -108,6 +110,11 @@ $ curl -s localhost:8080/orders/4ba148b5...
 | `ORDER_TTL_MINUTES` | `15` | |
 | `MIN_REFUND_USDC` | `0.10` | Unmatched USDC payments below this are kept, not refunded, so dust cannot drain the merchant's fees. Up to 7 decimals, above 0. |
 | `FAKE_SUPPLIER_FAIL_PLANS` | empty | Comma-separated plan ids the fake supplier refuses (a permanent failure), to demonstrate refunds. |
+| `BALANCE_CONTRACT_ID` | `contract_id` of `contracts/deployments/testnet.json` | The [balance contract](#balance-contract) holding pay-as-you-go deposits. Its operator must be the merchant account. |
+| `SOROBAN_RPC_URL` | `https://soroban-testnet.stellar.org` | Stellar RPC used to read and simulate contract calls. Must be on testnet. |
+| `USAGE_SIM_INTERVAL_SECONDS` | `20` | How often each active pay-as-you-go plan reports simulated usage. At least 1. |
+| `USAGE_SIM_MB` | `25` | MB per simulated usage report. At least 1. |
+| `PAYG_VALIDITY_SECONDS` | `0` | When above 0, new pay-as-you-go plans end this many seconds after the order instead of after the plan's days, to watch expiry. |
 
 ### Payment watcher
 
@@ -198,6 +205,103 @@ make unmatched                                         # refund=refunded refund_
 `ORDER_TTL_MINUTES=1 make dev-backend` and paying after a minute shows a late payment refunded;
 paying a `fulfilled` order a second time shows a double payment refunded.
 
+### Pay as you go
+
+Plans with `"payg": true` have no data allowance: the person deposits USDC into the
+[balance contract](#balance-contract), eSIM Pay charges each usage report against it, and the
+unused rest goes back when the plan ends. The fake supplier's eSIMs carry no traffic, so usage is
+simulated (`usage_simulated` is always `true`). Testnet only.
+
+At start the server reads the contract from `BALANCE_CONTRACT_ID` (or the deployment file) and
+checks over `SOROBAN_RPC_URL` that the RPC is on testnet and that the contract's operator is the
+merchant account. If any of that fails it logs one line starting `pay-as-you-go plans hidden:` and
+runs without them: `GET /plans` omits them and `POST /orders` answers 422 for them. Fixed plans are
+unaffected either way.
+
+`GET /plans` lists them with `price_usdc` equal to the deposit, plus `payg`, `price_per_mb_usdc`
+(wholesale price per MB plus `MARKUP_PERCENT`, rounded up to the stroop) and `deposit_usdc`.
+Fixed plans have none of the three.
+
+```sh
+$ curl -s 'localhost:8080/plans?country=TH'
+[..., {"id":"th-payg-15d","country":"TH","country_name":"Thailand","data_mb":0,"validity_days":15,"price_usdc":"5.0000000","kyc_required":false,"payg":true,"price_per_mb_usdc":"0.0028750","deposit_usdc":"5.0000000"}]
+```
+
+`POST /orders` for one needs `account`, the `G...` account that will deposit (400 otherwise). The
+order then has a `payg` object: the wallet calls the contract's `open(user=account, plan_id=plan_key,
+deposit, price_per_mb, expires_at)` with exactly these values, in stroops and Unix seconds, before
+the order's `expires_at`. Do not send a classic payment to `pay_to`/`memo` for these orders: it
+matches nothing and is refunded like any [unmatched payment](#refunds-of-unmatched-payments).
+
+| `payg` field | |
+| --- | --- |
+| `contract_id`, `token_contract_id`, `network_passphrase` | The balance contract, its USDC Stellar Asset Contract and the testnet passphrase. |
+| `plan_key` | 64 hex characters, the contract's `plan_id` (`BytesN<32>`). |
+| `account`, `deposit`, `price_per_mb`, `expires_at` | The terms the `open` call must carry. `expires_at` is when the plan ends. |
+| `usage_simulated` | `true`: usage reports are simulated. |
+| `mb_used`, `charged`, `remaining` | Totals of the charges confirmed so far. |
+| `charges` | `[{"report_id", "mb", "amount", "tx_hash", "at"}]`, confirmed charges, oldest first. |
+| `open_tx_hash` | The `open` transaction, once found (also in `payment_tx_hash`). |
+| `close_tx_hash`, `refunded`, `close_reason` | Once closed: the close transaction, what it returned to `account` and why (`expired`, `ended by user`, `deposit used up`, `supplier failed`, or `deposit rejected: <why>`). `charged` is then read from the close transaction. |
+
+| Status | Meaning |
+| --- | --- |
+| `pending`, `expired` | As for fixed plans: no deposit yet, or none before `expires_at`. |
+| `paid` | Deposit confirmed; ordering the eSIM. |
+| `active` | The eSIM is ready (`esim`) and usage is charged. |
+| `closing` | Ending: the worker is closing the plan on the contract. |
+| `closed` | Ended; `refunded` went back to `account` and `charged` to the merchant. |
+| `refunded` | The plan never started: the supplier failed or the deposit did not match, and the whole deposit went back. |
+
+`POST /orders/{id}/close` ends an `active` plan early: 202 with the order, now `closing`. On a
+`closing` or `closed` order it changes nothing and answers 200; on a pay-as-you-go order not yet
+active it answers 409; on a fixed order, 404.
+
+The flow, all in the fulfilment worker:
+
+1. **Deposit.** Every 3 seconds the worker reads `plan(plan_key)` over RPC for each pending order
+   (and for an hour after it expired). It never trusts a hash from the browser. A plan opened by
+   `account` with exactly the order's deposit, price and expiry, in a transaction before the order
+   expired, confirms it: `paid`, with the open transaction's hash. Any other plan under that key is
+   closed at once, which returns the whole deposit: `refunded` with `deposit rejected: <why>`.
+2. **eSIM.** Ordered like a fixed plan. On success the order is `active`; on a supplier failure the
+   plan is closed with nothing charged and the order is `refunded`.
+3. **Usage.** Every `USAGE_SIM_INTERVAL_SECONDS` an active plan gets a report of `USAGE_SIM_MB`,
+   stored in `usage_reports` before it is charged with `charge(plan_key, report_id, mb, amount)`,
+   `amount = mb * price_per_mb`, capped at what is left of the deposit. Report ids count up from 1,
+   so the contract rejects a report charged twice (`StaleReport`); the worker treats that as done.
+   No report is made in the last 30 seconds before `expires_at`.
+4. **Close.** At `expires_at`, when the deposit is used up, or after `POST /orders/{id}/close`, the
+   worker calls `close(plan_key, operator)`. The contract pays the charged total to the merchant and
+   the rest to `account`; the worker reads both amounts from the transaction's `closed` event.
+
+Every contract call is a merchant transaction like a refund: one at a time through the same worker
+loop, signed and stored before it is submitted, and looked up after a crash before anything new is
+built, so a restart never charges a report twice or closes twice. Fixed orders and unmatched
+refunds take turns with them.
+
+Locally, with `make testnet-setup` done:
+
+```sh
+contracts/scripts/deploy-testnet.sh                # your own contract, operated by your MERCHANT; writes contracts/deployments/testnet.json
+USAGE_SIM_INTERVAL_SECONDS=10 make dev-backend     # logs "pay-as-you-go plans on balance contract C..."
+make dev-web                                       # buy a Pay as you go plan in the demo wallet
+```
+
+Do not commit the `testnet.json` the script writes; or set `BALANCE_CONTRACT_ID` to your contract
+instead. To open a plan without the browser, as `USER` with the Stellar CLI (the key is `USER_SECRET`
+in `backend/.env.testnet`):
+
+```sh
+curl -s -X POST localhost:8080/orders -d '{"plan_id":"th-payg-15d","account":"<USER address>"}'
+STELLAR_ACCOUNT=<USER secret> stellar contract invoke --network testnet --send=yes --id <contract_id> -- open \
+  --user <account> --plan_id <plan_key> --deposit 50000000 --price_per_mb 28750 --expires_at <expires_at in Unix seconds>
+curl -s -X POST localhost:8080/orders/<id>/close   # end early; GET /orders/<id> shows closing, then closed
+```
+
+`FAKE_SUPPLIER_FAIL_PLANS=th-payg-15d` shows the supplier-failure return; `PAYG_VALIDITY_SECONDS=180`
+shows expiry within minutes; a different `--deposit` shows a rejected deposit.
+
 ### Identity (KYC)
 
 Some plans (`"kyc_required": true` in `GET /plans`) need an identity check before they can be
@@ -268,7 +372,7 @@ Each `make testnet-kyc` run first deletes `USER`'s stored identity, so it always
 
 | Path | Contents |
 | --- | --- |
-| `backend/` | Go HTTP API. Entry points: `cmd/server`, `cmd/testnet-setup`, `cmd/testnet-pay`, `cmd/testnet-kyc`. Packages in `internal/`: `supplier` (plan catalogue and ordering, a fixed fake until we have supplier credentials), `orders` (pricing, SQLite storage, payment matching rules), `watcher` (follows Horizon), `fulfil` (supplier orders and refunds), `auth` (SEP-10 and session tokens), `kyc` (SEP-12 customers), `testnet` (shared testnet constants). |
+| `backend/` | Go HTTP API. Entry points: `cmd/server`, `cmd/testnet-setup`, `cmd/testnet-pay`, `cmd/testnet-kyc`. Packages in `internal/`: `supplier` (plan catalogue and ordering, a fixed fake until we have supplier credentials), `orders` (pricing, SQLite storage, payment matching rules), `watcher` (follows Horizon), `fulfil` (supplier orders, refunds and pay-as-you-go contract calls), `balance` (balance contract calls over Stellar RPC), `auth` (SEP-10 and session tokens), `kyc` (SEP-12 customers), `testnet` (shared testnet constants). |
 | `web/` | Vite + React + TypeScript app. |
 | `contracts/` | Cargo workspace of Soroban contracts: `balance/`, see [Balance contract](#balance-contract). |
 | `.github/workflows/` | CI. |
@@ -303,6 +407,8 @@ Each rejection is a distinct `Error` variant. `open`, `charge` and `close` publi
 
 - **The checkout module**, `<esim-pay-checkout>`: country, plan, review, payment and the eSIM
   result (QR code, activation details, install steps), or a refunded, refund failed or expired state.
+  Pay-as-you-go plans add a deposit, a live usage view and ending the plan (see
+  [Pay as you go in the checkout](#pay-as-you-go-in-the-checkout)).
   It is a custom element with React inside a shadow root, so host page CSS cannot reach in and its
   styles cannot leak out. It never sees keys: it asks the host wallet to pay. Source: `web/src/checkout/`.
 - **The demo wallet** at `/` ("Tern", labelled Testnet demo). It creates a testnet key in the
@@ -333,7 +439,8 @@ is not part of `make check` because one test uses the real testnet:
 | Project | What it does |
 | --- | --- |
 | `live` | Creates and funds a wallet, tops up USDC, buys a plan and waits for `paid` (and checks that it made no `/auth` or `/kyc` request). `kyc-live.spec.ts` buys the ID-check plan `kr-10gb-30d` three ways: (a) identity saved in the wallet, nothing typed; (b) no identity, the form; (c) a partial identity, only the missing fields asked. Each checks the order (plan, `paid` or later, Horizon), signs in itself to read `ACCEPTED`, and that identity values went only to `KYC_SERVER` and the token reached no storage or console line. Needs network and the backend on :8080. Prints the order id, payment hash and every host contacted. |
-| `mobile-light`, `mobile-dark`, `desktop-light`, `desktop-dark` | The same flow against a mocked API and a mocked Horizon (no network), ending in `fulfilled` (the QR is decoded and compared with the `lpa`), `refunded` and `expired`; plus reload resume, a keyboard-only purchase and the embedding test with hostile host CSS (`web/e2e/fixtures/embed.html`). `kyc-mocked.spec.ts` covers the identity states against mocked SEP-1/10/12 endpoints (real challenges signed by a throwaway key): empty and filled identity, sign-in and consent sheets, shared confirmation, the form and a field error, declining, a cancelled sign-in, an expired token, a reload, a keyboard-only form run, and the wallet refusing a payment passed as a challenge. |
+| `live` (pay as you go) | `payg-live.spec.ts`: a fresh wallet deposits 5 USDC for `th-payg-15d`, waits for two charges, ends the plan and waits for `closed`; checks every transaction on Horizon, that `refunded` is the deposit minus the charges and that the wallet's USDC fell by exactly the charges. Prints the order id and every hash. Skipped, with the reason, when the backend lists no pay-as-you-go plans. |
+| `mobile-light`, `mobile-dark`, `desktop-light`, `desktop-dark` | The same flow against a mocked API and a mocked Horizon (no network), ending in `fulfilled` (the QR is decoded and compared with the `lpa`), `refunded` and `expired`; plus reload resume, a keyboard-only purchase and the embedding test with hostile host CSS (`web/e2e/fixtures/embed.html`). `kyc-mocked.spec.ts` covers the identity states against mocked SEP-1/10/12 endpoints (real challenges signed by a throwaway key): empty and filled identity, sign-in and consent sheets, shared confirmation, the form and a field error, declining, a cancelled sign-in, an expired token, a reload, a keyboard-only form run, and the wallet refusing a payment passed as a challenge. `payg-mocked.spec.ts` covers pay as you go against a mocked API, Horizon and Stellar RPC: the plan list, the deposit sheet, the active usage view, the end-plan confirmation and the closed state, a reload, and the wallet refusing a simulated deposit that moves more than it shows. |
 
 Each main state is screenshotted at 390x844 and 1280x800 in light and dark into
 `web/e2e-screenshots/<project>/` (git ignores it) and scanned with axe; serious or critical
@@ -434,3 +541,33 @@ value; Share returns only the requested fields it has, Decline returns `null`. T
    rest, and the form asks only for the missing ones.
 
 Use test data only; nothing checks that an identity is real.
+
+### Pay as you go in the checkout
+
+The host adds `account` (as for ID checks) and a `deposit` function. Without both, pay-as-you-go
+plans are listed but disabled, with a note that the wallet cannot make contract deposits.
+
+```js
+checkout.deposit = async ({ contractId, planKey, deposit, pricePerMb, expiresAt, tokenContractId, account, network }) => {
+  // deposit, pricePerMb: USDC strings with up to 7 decimals; expiresAt: ISO 8601; planKey: 64 hex; network: "testnet"
+  // Build open(account, planKey, deposit, pricePerMb, expiresAt) on contractId, simulate it, show the
+  // terms, sign and submit. Refuse if the simulated call is anything else.
+  return transactionHash
+}
+```
+
+Resolve after submitting; reject with a short sentence when the person declines or anything fails.
+The module does not trust the hash: it polls `GET /orders/{id}`, which only turns `paid` once the
+backend has read the plan from the contract. Step indicator: Destination, Plan, Deposit, eSIM. After
+the deposit it shows the QR code, a usage view labelled "Simulated usage" with the charges and their
+Stellar Expert links, "End plan and get the rest back" with a confirmation, and the closed state
+with what was charged and returned. A reload resumes any of them.
+
+The demo wallet's `deposit` (`prepareDeposit` and `sendDeposit` in `web/src/wallet/stellar.ts`)
+checks the request (testnet, its own account, sane amounts, future expiry), simulates the call over
+Stellar RPC and refuses to sign unless the assembled transaction is a single `open` on `contractId`
+with exactly the shown arguments, its authorisation covers only that call and one token `transfer`
+of `deposit` from the account to the contract, and the fee is at most 1 XLM. Only then does it show
+a sheet with the deposit, the price per MB, the most that can be charged (the whole deposit), that
+unused USDC returns, the end date, the contract address and the fee. It checks the signed
+transaction again before submitting.

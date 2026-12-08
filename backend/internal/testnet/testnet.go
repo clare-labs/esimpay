@@ -13,6 +13,8 @@ import (
 
 const (
 	HorizonURL = "https://horizon-testnet.stellar.org/"
+	// RPCURL is the default Stellar RPC (Soroban) server; SOROBAN_RPC_URL overrides it.
+	RPCURL     = "https://soroban-testnet.stellar.org"
 	Passphrase = network.TestNetworkPassphrase
 	// Circle's testnet issuer: https://developers.circle.com/stablecoins/usdc-contract-addresses
 	USDCIssuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"

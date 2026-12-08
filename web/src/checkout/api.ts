@@ -6,9 +6,44 @@ export interface Plan {
   validity_days: number
   price_usdc: string
   kyc_required: boolean
+  /** Pay-as-you-go: a deposit is held in the balance contract and usage is charged per MB. price_usdc is the deposit. */
+  payg?: boolean
+  price_per_mb_usdc?: string
+  deposit_usdc?: string
 }
 
-export type OrderStatus = 'pending' | 'paid' | 'fulfilled' | 'refunded' | 'refund_failed' | 'expired'
+export type OrderStatus =
+  | 'pending'
+  | 'paid'
+  | 'fulfilled'
+  | 'refunded'
+  | 'refund_failed'
+  | 'expired'
+  // pay-as-you-go only
+  | 'active'
+  | 'closing'
+  | 'closed'
+
+/** A pay-as-you-go order's plan in the balance contract. Amounts are USDC. */
+export interface Payg {
+  contract_id: string
+  plan_key: string
+  account: string
+  deposit: string
+  price_per_mb: string
+  expires_at: string
+  token_contract_id: string
+  network_passphrase: string
+  usage_simulated: boolean
+  mb_used: number
+  charged: string
+  remaining: string
+  refunded?: string
+  open_tx_hash?: string
+  charges: { report_id: number; mb: number; amount: string; tx_hash: string; at: string }[]
+  close_tx_hash?: string
+  close_reason?: string
+}
 
 export interface Order {
   id: string
@@ -26,6 +61,7 @@ export interface Order {
   payer?: string
   esim?: { supplier_order_id: string; iccid: string; lpa: string }
   refund_tx_hash?: string
+  payg?: Payg
 }
 
 /** What the module asks the host wallet to pay. The host signs and submits it, then resolves with the transaction hash. */
@@ -39,6 +75,24 @@ export interface PaymentRequest {
 }
 
 export type PayFunction = (request: PaymentRequest) => Promise<string>
+
+/**
+ * What the module asks the host wallet to deposit for a pay-as-you-go plan: the wallet calls
+ * `open(account, planKey, deposit, pricePerMb, expiresAt)` on the balance contract with `account`
+ * as the source, then resolves with the transaction hash. Amounts are USDC, expiresAt is ISO 8601.
+ */
+export interface DepositRequest {
+  contractId: string
+  planKey: string
+  deposit: string
+  pricePerMb: string
+  expiresAt: string
+  tokenContractId: string
+  account: string
+  network: 'testnet'
+}
+
+export type DepositFunction = (request: DepositRequest) => Promise<string>
 
 /** A SEP-10 challenge for the host wallet to check and sign. It resolves with the signed transaction XDR. */
 export interface ChallengeRequest {
@@ -146,8 +200,10 @@ export function createApi(base: string) {
 
   return {
     plans: () => call<Plan[]>(`${root}/plans`),
-    createOrder: (planId: string, token?: string) => call<Order>(`${root}/orders`, json('POST', { plan_id: planId }, token)),
+    createOrder: (planId: string, token?: string, account?: string) =>
+      call<Order>(`${root}/orders`, json('POST', account ? { plan_id: planId, account } : { plan_id: planId }, token)),
     order: (id: string) => call<Order>(`${root}/orders/${encodeURIComponent(id)}`),
+    closeOrder: (id: string) => call<Order>(`${root}/orders/${encodeURIComponent(id)}/close`, { method: 'POST' }),
 
     async stellarInfo(): Promise<StellarInfo> {
       const res = await send(`${root}/.well-known/stellar.toml`)
@@ -183,6 +239,20 @@ export function paymentRequest(order: Order): PaymentRequest {
     assetCode: order.asset_code,
     assetIssuer: order.asset_issuer,
     memo: order.memo,
+    network: 'testnet',
+  }
+}
+
+export function depositRequest(order: Order & { payg: Payg }): DepositRequest {
+  const p = order.payg
+  return {
+    contractId: p.contract_id,
+    planKey: p.plan_key,
+    deposit: p.deposit,
+    pricePerMb: p.price_per_mb,
+    expiresAt: p.expires_at,
+    tokenContractId: p.token_contract_id,
+    account: p.account,
     network: 'testnet',
   }
 }

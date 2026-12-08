@@ -1,5 +1,17 @@
 import type { Page } from '@playwright/test'
-import { Keypair, Networks, WebAuth } from '@stellar/stellar-sdk'
+import {
+  Account,
+  Address,
+  Keypair,
+  nativeToScVal,
+  Networks,
+  Operation,
+  SorobanDataBuilder,
+  TransactionBuilder,
+  WebAuth,
+  xdr,
+  type Transaction,
+} from '@stellar/stellar-sdk'
 import { FIELD_META, KYC_FIELDS, validateField } from '../src/shared/kyc'
 
 const USDC_ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'
@@ -213,4 +225,175 @@ export async function mockKyc(page: Page, options: { expireFirstToken?: boolean 
     return route.fulfill({ json: Object.keys(fields).length ? { status: 'NEEDS_INFO', fields } : { status: 'ACCEPTED' } })
   })
   return state
+}
+
+export const BALANCE_CONTRACT = 'CBEZ65MNDA5MRDFLCWOXW2FCC57UUJRDKX67CKSPIMGKAPTFCEL3KL2B'
+const TOKEN_CONTRACT = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
+export const CLOSE_TX = 'c'.repeat(8) + randomHex().slice(8)
+const PAYG_PLAN = {
+  id: 'jp-payg-30d',
+  country: 'JP',
+  country_name: 'Japan',
+  data_mb: 0,
+  validity_days: 30,
+  price_usdc: '10.0000000',
+  kyc_required: false,
+  payg: true,
+  price_per_mb_usdc: '0.0040250',
+  deposit_usdc: '10.0000000',
+}
+
+/**
+ * The eSIM Pay API for a pay-as-you-go purchase. After the wallet deposits, each GET of the order
+ * moves it on: paid, then active with two charges. Ending the plan makes it closing, then closed.
+ */
+export async function mockPaygApi(page: Page) {
+  const state: {
+    order: Record<string, unknown> | null
+    account: string
+    txHash: string | null
+    polls: number
+    closedAt: number | null
+  } = {
+    order: null,
+    account: '',
+    txHash: null,
+    polls: 0,
+    closedAt: null, // the poll count when the plan was ended
+  }
+  const charge = (n: number, ago: number) => ({
+    report_id: n,
+    mb: 25,
+    amount: '0.1006250',
+    tx_hash: randomHex(),
+    at: new Date(Date.now() - ago).toISOString(),
+  })
+  await page.route('**/api/plans', (route) => route.fulfill({ json: [...PLANS, PAYG_PLAN] }))
+  await page.route('**/api/orders', async (route) => {
+    const body = route.request().postDataJSON()
+    if (body.plan_id !== PAYG_PLAN.id || !/^G[A-Z2-7]{55}$/.test(body.account)) {
+      return route.fulfill({ status: 400, json: { error: 'bad request' } })
+    }
+    const account: string = (state.account = body.account)
+    const now = Date.now()
+    state.order = {
+      id: randomHex().slice(0, 32),
+      plan_id: PAYG_PLAN.id,
+      amount_usdc: '10.0000000',
+      asset_code: 'USDC',
+      asset_issuer: USDC_ISSUER,
+      pay_to: MERCHANT,
+      memo_type: 'text',
+      memo: randomHex().slice(0, 16),
+      status: 'pending',
+      created_at: new Date(now).toISOString(),
+      expires_at: new Date(now + 15 * 60_000).toISOString(),
+      payg: {
+        contract_id: BALANCE_CONTRACT,
+        plan_key: randomHex(),
+        account,
+        deposit: '10.0000000',
+        price_per_mb: '0.0040250',
+        expires_at: new Date(now + 30 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z'),
+        token_contract_id: TOKEN_CONTRACT,
+        network_passphrase: Networks.TESTNET,
+        usage_simulated: true,
+        mb_used: 0,
+        charged: '0.0000000',
+        remaining: '10.0000000',
+        charges: [],
+      },
+    }
+    await route.fulfill({ status: 201, json: state.order })
+  })
+  await page.route('**/api/orders/*/close', async (route) => {
+    state.closedAt = state.polls
+    await route.fulfill({ status: 202, json: current() })
+  })
+  const charges = [charge(1, 40_000), charge(2, 20_000)]
+  function current() {
+    const o = state.order!
+    const payg = o.payg as Record<string, unknown>
+    let body: Record<string, unknown> = { ...o }
+    if (!state.txHash) return body
+    const step = state.polls++
+    body = { ...body, status: 'paid', payment_tx_hash: state.txHash, payer: state.account, payg: { ...payg, open_tx_hash: state.txHash } }
+    if (step >= 1) {
+      body = {
+        ...body,
+        status: 'active',
+        esim: { supplier_order_id: 'sup-2042', iccid: '8981100022233344466', lpa: LPA },
+        payg: { ...(body.payg as object), mb_used: 50, charged: '0.2012500', remaining: '9.7987500', charges },
+      }
+    }
+    if (state.closedAt !== null) {
+      body = { ...body, status: 'closing', payg: { ...(body.payg as object), close_reason: 'ended by user' } }
+      if (step > state.closedAt) {
+        body = {
+          ...body,
+          status: 'closed',
+          payg: { ...(body.payg as object), remaining: '0.0000000', refunded: '9.7987500', close_tx_hash: CLOSE_TX },
+        }
+      }
+    }
+    return body
+  }
+  await page.route('**/api/orders/*', async (route) => {
+    if (!state.order) return route.fulfill({ status: 404, json: { error: 'order not found' } })
+    await route.fulfill({ json: current() })
+  })
+  return state
+}
+
+/**
+ * Stellar RPC on testnet, answering simulateTransaction as the balance contract would for open:
+ * the user's authorisation of the call and of the USDC transfer into the contract.
+ * With `tamper`, the simulation authorises a bigger transfer, which the wallet must refuse.
+ */
+export async function mockRpc(page: Page, options: { tamper?: boolean } = {}) {
+  await page.route('https://soroban-testnet.stellar.org/**', async (route) => {
+    const req = route.request().postDataJSON()
+    if (req.method !== 'simulateTransaction') return route.fulfill({ json: { jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'not mocked' } } })
+    const tx = TransactionBuilder.fromXDR(req.params.transaction, Networks.TESTNET) as Transaction
+    const func = (tx.operations[0] as Operation.InvokeHostFunction).func
+    if (func.type !== 'hostFunctionTypeInvokeContract') throw new Error('not a contract call')
+    const [user, , deposit] = func.invokeContract.args
+    const amount = options.tamper ? nativeToScVal(999_000_000n, { type: 'i128' }) : deposit
+    const transfer = new TransactionBuilder(new Account(tx.source, '1'), { fee: '100', networkPassphrase: Networks.TESTNET })
+      .addOperation(
+        Operation.invokeContractFunction({
+          contract: TOKEN_CONTRACT,
+          function: 'transfer',
+          args: [user, new Address(BALANCE_CONTRACT).toScVal(), amount],
+        }),
+      )
+      .setTimeout(60)
+      .build()
+    const transferFn = (transfer.operations[0] as Operation.InvokeHostFunction).func
+    if (transferFn.type !== 'hostFunctionTypeInvokeContract') throw new Error('not a contract call')
+    const auth = new xdr.SorobanAuthorizationEntry({
+      credentials: xdr.SorobanCredentials.sorobanCredentialsSourceAccount(),
+      rootInvocation: new xdr.SorobanAuthorizedInvocation({
+        function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(func.invokeContract),
+        subInvocations: [
+          new xdr.SorobanAuthorizedInvocation({
+            function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(transferFn.invokeContract),
+            subInvocations: [],
+          }),
+        ],
+      }),
+    })
+    await route.fulfill({
+      json: {
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          latestLedger: 1234567,
+          minResourceFee: '184213',
+          transactionData: new SorobanDataBuilder().setResourceFee(184_213).build().toXDR('base64'),
+          results: [{ auth: [auth.toXDR('base64')], xdr: 'AAAAAQ==' }],
+        },
+      },
+    })
+  })
 }

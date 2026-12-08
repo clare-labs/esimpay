@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { ChallengeRequest, PayFunction, PaymentRequest, ShareKycFunction, SignChallengeFunction } from './checkout/api'
+import type {
+  ChallengeRequest,
+  DepositFunction,
+  PayFunction,
+  PaymentRequest,
+  ShareKycFunction,
+  SignChallengeFunction,
+} from './checkout/api'
 import { formatAmount, shortKey } from './checkout/format'
 import { ConfirmSheet } from './wallet/ConfirmSheet'
 import { ConsentSheet } from './wallet/ConsentSheet'
+import { DepositSheet } from './wallet/DepositSheet'
 import { forgetIdentity, loadIdentity, pickShared, saveIdentity } from './wallet/identity'
 import { IdentityPanel } from './wallet/IdentityPanel'
 import { readChallenge } from './wallet/sep10'
@@ -18,10 +26,14 @@ import {
   keySigner,
   loadKeypair,
   payRequest,
+  prepareDeposit,
+  sendDeposit,
   recentActivity,
+  validateDeposit,
   validateRequest,
   type AccountState,
   type Activity,
+  type PreparedDeposit,
 } from './wallet/stellar'
 
 const TOP_UP = '10'
@@ -35,6 +47,12 @@ type Freighter =
 
 interface Pending {
   request: PaymentRequest
+  resolve: (hash: string) => void
+  reject: (e: Error) => void
+}
+
+interface PendingDeposit {
+  prepared: PreparedDeposit
   resolve: (hash: string) => void
   reject: (e: Error) => void
 }
@@ -65,6 +83,7 @@ export function App() {
   const [freighter, setFreighter] = useState<Freighter>({ state: 'checking' })
   const [signer, setSigner] = useState<'key' | 'freighter'>('key')
   const [pending, setPending] = useState<Pending | null>(null)
+  const [pendingDeposit, setPendingDeposit] = useState<PendingDeposit | null>(null)
   const [pendingSignIn, setPendingSignIn] = useState<PendingSignIn | null>(null)
   const [pendingShare, setPendingShare] = useState<PendingShare | null>(null)
   const [identity, setIdentity] = useState(loadIdentity)
@@ -190,6 +209,36 @@ export function App() {
   function cancelPayment() {
     pending?.reject(new Error('You cancelled the payment.'))
     setPending(null)
+  }
+
+  // The checkout calls this for a pay-as-you-go plan. The open call is built and simulated first and
+  // refused unless it is exactly the deposit shown; the person then confirms it in the sheet.
+  const deposit = useCallback<DepositFunction>(
+    async (request) => {
+      if (!payerAddress) throw new Error('Set up the test wallet first.')
+      validateDeposit(request, payerAddress)
+      const prepared = await prepareDeposit(request)
+      return new Promise((resolve, reject) => setPendingDeposit({ prepared, resolve, reject }))
+    },
+    [payerAddress],
+  )
+
+  async function confirmDeposit() {
+    if (!pendingDeposit) return
+    try {
+      if (!payer || payer.address !== pendingDeposit.prepared.request.account) throw new Error('The signing account changed. Try again.')
+      pendingDeposit.resolve(await sendDeposit(pendingDeposit.prepared, payer.sign))
+      refresh()
+    } catch (e) {
+      pendingDeposit.reject(e instanceof Error ? e : new Error(message(e)))
+    } finally {
+      setPendingDeposit(null)
+    }
+  }
+
+  function cancelDeposit() {
+    pendingDeposit?.reject(new Error('You cancelled the deposit.'))
+    setPendingDeposit(null)
   }
 
   // The checkout calls this to sign in (SEP-10). Anything that is not a valid challenge for this
@@ -351,6 +400,7 @@ export function App() {
             theme="auto"
             account={payerAddress}
             pay={pay}
+            deposit={deposit}
             signChallenge={signChallenge}
             shareKyc={shareKyc}
           />
@@ -440,6 +490,17 @@ export function App() {
           balance={payer.balance}
           onConfirm={confirmPayment}
           onCancel={cancelPayment}
+        />
+      )}
+      {pendingDeposit && payer && (
+        <DepositSheet
+          request={pendingDeposit.prepared.request}
+          feeXlm={pendingDeposit.prepared.feeXlm}
+          from={payer.address}
+          fromLabel={payer.label}
+          balance={payer.balance}
+          onConfirm={confirmDeposit}
+          onCancel={cancelDeposit}
         />
       )}
       {pendingSignIn && payer && (

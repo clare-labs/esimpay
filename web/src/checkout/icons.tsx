@@ -26,3 +26,4 @@ export const ExternalIcon = () => <Icon d="M11 4h5v5M16 4l-7 7M14 12v4H4V6h4" />
 export const SearchIcon = () => <Icon d="M9 15a6 6 0 1 0 0-12 6 6 0 0 0 0 12M13.5 13.5 17 17" />
 export const AlertIcon = () => <Icon d="M10 3 2.5 16.5h15zM10 8v4M10 14.2v.1" />
 export const ClockIcon = () => <Icon d="M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14M10 6v4l2.5 1.5" />
+export const MeterIcon = () => <Icon d="M3.5 14.5a6.5 6.5 0 1 1 13 0M10 14.5l3.2-4.7M3.5 17h13" />

@@ -3,8 +3,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [[ $# == 0 ]] || die "usage: $0 (testnet only, no arguments)"
 
-issuer=${USDC_ISSUER:-$(sed -nE 's/^[[:space:]]*usdcIssuer[[:space:]]*=[[:space:]]*"(G[A-Z2-7]{55})".*/\1/p' "$ROOT/backend/cmd/testnet-setup/main.go")}
-[[ -n $issuer ]] || die "could not read usdcIssuer; set USDC_ISSUER"
+issuer=${USDC_ISSUER:-$(sed -nE 's/^[[:space:]]*USDCIssuer[[:space:]]*=[[:space:]]*"(G[A-Z2-7]{55})".*/\1/p' "$ROOT/backend/internal/testnet/testnet.go")}
+[[ -n $issuer ]] || die "could not read USDCIssuer; set USDC_ISSUER"
 
 # Always build: cargo does nothing when the wasm is current, and a stale one is never deployed.
 (cd "$ROOT/contracts" && cli contract build --locked)

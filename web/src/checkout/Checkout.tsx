@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   ApiError,
   createApi,
+  depositRequest,
   paymentRequest,
+  type DepositFunction,
   TESTNET_PASSPHRASE,
   type Order,
   type OrderStatus,
@@ -24,6 +26,8 @@ export type Theme = 'light' | 'dark' | 'auto'
 export interface CheckoutProps {
   apiBase: string
   pay?: PayFunction
+  /** With `account`, lets pay-as-you-go plans be bought: the wallet deposits into the balance contract. */
+  deposit?: DepositFunction
   /** With `account`, lets plans that need an ID check be bought: the wallet signs the SEP-10 challenge. */
   signChallenge?: SignChallengeFunction
   /** Optional: the wallet shares identity details it stores, with the person's consent. */
@@ -50,6 +54,8 @@ const POLL_MS = 3000
 const LATE_CONFIRMATION_MS = 60_000
 const STEPS = ['Destination', 'Plan', 'Payment', 'eSIM']
 const STEPS_WITH_ID = ['Destination', 'Plan', 'Identity', 'Payment', 'eSIM']
+const STEPS_PAYG = ['Destination', 'Plan', 'Deposit', 'eSIM']
+const ACCOUNT = /^G[A-Z2-7]{55}$/
 
 // Which plan's identity step is open, so a reload comes back to it. Never the token.
 function readIdentityStep(key: string) {
@@ -98,11 +104,12 @@ function useNow(active: boolean) {
   return now
 }
 
-export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme = 'auto', accent }: CheckoutProps) {
+export function Checkout({ apiBase, pay, deposit, signChallenge, shareKyc, account, theme = 'auto', accent }: CheckoutProps) {
   const api = useMemo(() => createApi(apiBase), [apiBase])
   const storageKey = `esim-pay-checkout:order:${apiBase}`
   const identityKey = `esim-pay-checkout:identity:${apiBase}`
-  const kycReady = !!signChallenge && !!account && /^G[A-Z2-7]{55}$/.test(account)
+  const kycReady = !!signChallenge && !!account && ACCOUNT.test(account)
+  const paygReady = !!deposit && !!account && ACCOUNT.test(account)
   // The SEP-10 token lives in memory only.
   const session = useRef<Session | null>(null)
 
@@ -119,6 +126,8 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
   const [paying, setPaying] = useState(false)
   const [payError, setPayError] = useState<string | null>(null)
   const [pollError, setPollError] = useState(false)
+  const [ending, setEnding] = useState(false)
+  const [endError, setEndError] = useState<string | null>(null)
 
   useEffect(() => {
     let live = true
@@ -169,6 +178,8 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
     !!order &&
     (status === 'pending' ||
       status === 'paid' ||
+      status === 'active' ||
+      status === 'closing' ||
       (status === 'expired' && !!txHash && now < expiresAt + LATE_CONFIRMATION_MS))
   const orderId = order?.id
 
@@ -243,18 +254,21 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
     setTxHash(null)
     setPayError(null)
     setPollError(false)
+    setEndError(null)
     setResume('idle')
     setView({ step: 'countries' })
   }
 
   async function handlePay(plan: Plan) {
-    if (!pay) return
+    if (plan.payg ? !deposit || !paygReady : !pay) return
     setPaying(true)
     setPayError(null)
     let current = order
     try {
       if (!current || current.plan_id !== plan.id) {
-        current = plan.kyc_required ? await authed((s) => api.createOrder(plan.id, s.token)) : await api.createOrder(plan.id)
+        current = plan.kyc_required
+          ? await authed((s) => api.createOrder(plan.id, s.token))
+          : await api.createOrder(plan.id, undefined, plan.payg ? account : undefined)
         writeStored(storageKey, { id: current.id })
         setOrder(current)
       }
@@ -269,7 +283,8 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
       return
     }
     try {
-      const hash = await pay(paymentRequest(current))
+      const c = current
+      const hash = c.payg ? await deposit!(depositRequest({ ...c, payg: c.payg })) : await pay!(paymentRequest(c))
       if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) {
         throw new Error('The wallet did not return a transaction hash.')
       }
@@ -282,11 +297,25 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
     }
   }
 
+  async function endPlan() {
+    if (!order) return
+    setEnding(true)
+    setEndError(null)
+    try {
+      setOrder(await api.closeOrder(order.id))
+    } catch (e) {
+      setEndError(message(e))
+    } finally {
+      setEnding(false)
+    }
+  }
+
   const plans = catalogue.plans
   const plan = order ? plans?.find((p) => p.id === order.plan_id) : undefined
   const flowPlanId = screen === 'status' ? order?.plan_id : 'planId' in view ? view.planId : undefined
-  const steps = plans?.find((p) => p.id === flowPlanId)?.kyc_required ? STEPS_WITH_ID : STEPS
-  const payStep = steps.indexOf('Payment')
+  const flowPlan = plans?.find((p) => p.id === flowPlanId)
+  const steps = flowPlan?.kyc_required ? STEPS_WITH_ID : flowPlan?.payg || order?.payg ? STEPS_PAYG : STEPS
+  const payStep = steps.length - 2
   const stepIndex =
     screen === 'countries'
       ? 0
@@ -298,18 +327,22 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
             ? payStep
             : payStep + 1
 
+  const what = order?.payg ? 'Deposit' : 'Payment'
   const announcement =
     screen === 'status'
       ? {
-          pending: 'Payment sent. Waiting for confirmation on Stellar testnet.',
-          paid: 'Payment confirmed. Your eSIM is being issued.',
+          pending: `${what} sent. Waiting for confirmation on Stellar testnet.`,
+          paid: `${what} confirmed. Your eSIM is being issued.`,
           fulfilled: 'Your eSIM is ready.',
-          refunded: 'Your payment was refunded.',
+          refunded: order?.payg ? 'Your deposit was returned.' : 'Your payment was refunded.',
           refund_failed: 'The eSIM could not be issued and the refund did not go through.',
           expired: 'This order expired.',
+          active: 'Your eSIM is active.',
+          closing: 'Ending your plan.',
+          closed: 'Your plan ended.',
         }[status ?? 'pending']
       : paying
-        ? 'Waiting for your wallet to approve the payment.'
+        ? `Waiting for your wallet to approve the ${flowPlan?.payg ? 'deposit' : 'payment'}.`
         : ''
 
   let body
@@ -332,6 +365,9 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
         plan={plan}
         txHash={txHash}
         pollError={pollError}
+        ending={ending}
+        endError={endError}
+        onEndPlan={endPlan}
         onStartOver={startOver}
         headingRef={headingRef}
       />
@@ -343,6 +379,7 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
         plans={plans}
         onBack={() => setView({ step: 'countries' })}
         kycReady={kycReady}
+        paygReady={paygReady}
         onPick={(p) => setView(p.kyc_required ? { step: 'identity', planId: p.id, autoStart: true } : { step: 'review', planId: p.id })}
         headingRef={headingRef}
       />
@@ -386,7 +423,7 @@ export function Checkout({ apiBase, pay, signChallenge, shareKyc, account, theme
         plan={reviewPlan}
         order={order}
         now={now}
-        canPay={!!pay}
+        canPay={reviewPlan.payg ? paygReady : !!pay}
         paying={paying}
         payError={payError}
         onPay={() => handlePay(reviewPlan)}
